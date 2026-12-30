@@ -13,7 +13,8 @@
 #   mb zram [SIZE|off]      开启 / 调整 / 关闭 ZRAM 交换空间
 #   mb net                  网络管理（内核/BBR+FQ/删除内核/IPv6/DNS/防火墙）
 #   mb fw                   隐身防火墙与一键初始化面板（兼容原 fw / vps-init）
-#   mb install [URL]        安装/更新快捷命令 (mb / fw，自动无缝迁移旧版 vps-init)
+#   mb snell                Snell v6 代理节点管理面板（兼容原 snell 命令）
+#   mb install [URL]        安装/更新快捷命令 (mb / fw / snell，自动无缝迁移旧版脚本)
 #   mb self-update [URL]    从 GitHub 更新脚本自身
 #   mb uninstall            卸载快捷命令
 #   mb help                 查看帮助
@@ -22,7 +23,7 @@ set -u
 
 TOOL_NAME="mybox"
 SHORT_CMD="mb"
-TOOL_VERSION="0.8.0"
+TOOL_VERSION="0.9.0"
 
 # 默认更新源（可通过 MYBOX_URL 环境变量覆盖）
 SCRIPT_REPO="a1195992737/mybox-vps-"
@@ -45,6 +46,22 @@ FW_NOTES_FILE="/etc/vps-stealth-notes.tsv"
 FW_PORTS_FILE="/etc/vps-stealth-ports.tsv"
 FW_SHORTCUT_BIN="${INSTALL_BIN%/*}/fw"
 FW_LEGACY_BIN="${INSTALL_BIN%/*}/vps-init"
+
+# Snell v6 状态与快捷命令路径（与原 snell-v6 / snell.sh 100% 兼容）
+SNELL_DIR="/etc/snell"
+SNELL_BIN="${SNELL_DIR}/snell-server"
+SNELL_CONF="${SNELL_DIR}/snell-server.conf"
+SNELL_NODE="${SNELL_DIR}/.node"
+SNELL_LOG="${SNELL_DIR}/snell.log"
+SNELL_VER_DEF="6.0.0"
+SNELL_SHORTCUT_BIN="${INSTALL_BIN%/*}/snell"
+SNELL_ALT_BIN="/usr/bin/snell"
+SNELL_LEGACY_BAK="/etc/snell-v6.legacy.bak"
+SNELL_GAI_CONF="/etc/gai.conf"
+SNELL_GAI_BAK="${SNELL_DIR}/gai.conf.bak"
+SNELL_GAI_MARK="${SNELL_DIR}/.gai.managed"
+SNELL_V6_SYSCTL_FILE="/etc/sysctl.d/99-snell-ipv4.conf"
+SNELL_V6_MARK="${SNELL_DIR}/.v6sysctl.managed"
 
 # ============================================================================
 # 公共工具层（配色、日志、系统检测、格式换算、HTTP 请求）
@@ -429,6 +446,17 @@ _sysinfo_services() {
         print_kv "Web 服务:" "${web_found[*]}"
     else
         print_kv "Web 服务:" "未检测到"
+    fi
+
+    if [[ -s "$SNELL_CONF" ]]; then
+        local snell_p="" snell_st="未运行"
+        snell_p=$(sed -n 's/^listen = [^,]*:\([0-9]*\).*/\1/p' "$SNELL_CONF" 2>/dev/null | head -n1)
+        if _snell_running; then
+            snell_st="${C_GREEN}运行中${C_RESET}"
+        else
+            snell_st="${C_YELLOW}未运行${C_RESET}"
+        fi
+        print_kv "Snell v6:" "${snell_st}${snell_p:+ (TCP ${snell_p})}"
     fi
 }
 
@@ -5718,18 +5746,1305 @@ fw_cli_legacy() {
 }
 
 # ============================================================================
+# 5. Snell v6 代理节点（完整整合 snell-v6 / snell.sh）
+# 说明：100% 兼容原 /etc/snell/snell-server.conf、/etc/snell/.node、
+#       systemd / OpenRC 服务及系统级 IPv4 优先标记文件，支持旧版无缝迁移。
+# ============================================================================
+
+SNELL_INIT=""
+SNELL_NETMODE="dual"
+SNELL_PORT=""
+SNELL_PSK=""
+SNELL_MODE="default"
+SNELL_NAME=""
+SNELL_PUB_V4=""
+SNELL_PUB_V6=""
+SNELL_SERVER_ADDR=""
+
+_snell_strip_ctrl() {
+    printf '%s' "$1" | tr -d '\r\n'
+}
+
+_snell_json_escape() {
+    printf '%s' "$1" | awk '
+        BEGIN { ORS="" }
+        {
+            if (NR > 1) printf "\\n"
+            s = $0
+            gsub(/\\/, "\\\\", s)
+            gsub(/"/, "\\\"", s)
+            gsub(/\t/, "\\t", s)
+            gsub(/\r/, "\\r", s)
+            gsub(/\b/, "\\b", s)
+            gsub(/\f/, "\\f", s)
+            printf "%s", s
+        }'
+}
+
+_snell_yaml_quote() {
+    printf '%s' "$1" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+_snell_url_encode() {
+    printf '%s' "$1" | LC_ALL=C od -An -tx1 -v | awk '
+        BEGIN { ORS="" }
+        function hex2dec(s,    n, j, c, idx) {
+            n = 0
+            for (j = 1; j <= length(s); j++) {
+                c = substr(s, j, 1)
+                idx = index("0123456789ABCDEF", c) - 1
+                n = n * 16 + idx
+            }
+            return n
+        }
+        {
+            for (i = 1; i <= NF; i++) {
+                h = toupper($i)
+                b = hex2dec(h)
+                if ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126) {
+                    printf "%c", b
+                } else {
+                    printf "%%%s", h
+                }
+            }
+        }'
+}
+
+_snell_b64_urlsafe() {
+    has_cmd base64 || return 1
+    base64 | tr -d '\r\n' | tr '+/' '-_' | tr -d '='
+}
+
+_snell_detect_init() {
+    if [[ -f /etc/alpine-release ]]; then
+        SNELL_INIT="openrc"
+    elif has_cmd systemctl; then
+        SNELL_INIT="systemd"
+    else
+        SNELL_INIT=""
+        return 1
+    fi
+    return 0
+}
+
+_snell_env_check() {
+    if ! is_root; then
+        log_err "该功能需要 root 权限运行，请使用 sudo 或切换到 root 用户。"
+        return 1
+    fi
+    if ! _snell_detect_init; then
+        log_err "仅支持 Alpine (OpenRC) 或 systemd (Debian/Ubuntu/RHEL 等)。"
+        return 1
+    fi
+    return 0
+}
+
+_snell_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64)  printf 'amd64' ;;
+        aarch64|arm64) printf 'aarch64' ;;
+        i386|i686)     printf 'i386' ;;
+        *)
+            log_err "Snell v6 不提供该架构的服务端：$(uname -m)"
+            return 1
+            ;;
+    esac
+}
+
+_snell_get_file() {
+    local url="$1" dst="$2"
+    if has_cmd curl; then
+        curl -fsSL --max-time 120 -o "$dst" "$url" 2>/dev/null
+    elif has_cmd wget; then
+        wget -q -T 60 -O "$dst" "$url" 2>/dev/null
+    else
+        return 1
+    fi
+}
+
+_snell_get_text() {
+    local url="$1"
+    if has_cmd curl; then
+        curl -fsSL --max-time 5 "$url" 2>/dev/null
+    elif has_cmd wget; then
+        wget -q -T 5 -O - "$url" 2>/dev/null
+    else
+        return 1
+    fi
+}
+
+_snell_ensure_deps() {
+    if ! has_cmd unzip; then
+        log_info "正在安装依赖: unzip"
+        if has_cmd apk; then
+            apk add --no-cache unzip >/dev/null 2>&1 || true
+        elif has_cmd apt-get; then
+            apt-get update >/dev/null 2>&1 || true
+            DEBIAN_FRONTEND=noninteractive apt-get install -y unzip >/dev/null 2>&1 || true
+        elif has_cmd dnf; then
+            dnf install -y unzip >/dev/null 2>&1 || true
+        elif has_cmd yum; then
+            yum install -y unzip >/dev/null 2>&1 || true
+        fi
+        if ! has_cmd unzip; then
+            log_err "unzip 安装失败，请手动安装后重试。"
+            return 1
+        fi
+    fi
+
+    if [[ "$SNELL_INIT" == "openrc" ]]; then
+        local apk_need=()
+        apk info -e gcompat >/dev/null 2>&1 || apk_need+=("gcompat")
+        apk info -e libstdc++ >/dev/null 2>&1 || apk_need+=("libstdc++")
+        if (( ${#apk_need[@]} > 0 )); then
+            log_info "安装 Alpine 运行库: ${apk_need[*]}"
+            if ! apk add --no-cache "${apk_need[@]}" >/dev/null 2>&1; then
+                log_err "安装 Alpine 运行库失败: ${apk_need[*]}"
+                return 1
+            fi
+        fi
+    fi
+    return 0
+}
+
+_snell_fetch_core_to() {
+    local ver="$1" dst="$2" a="" url="" tmpdir="" out="" rc=0
+    a="$(_snell_arch)" || return 1
+    url="https://dl.nssurge.com/snell/snell-server-v${ver}-linux-${a}.zip"
+    tmpdir="$(mktemp -d)" || { log_err "创建临时目录失败 (mktemp)。"; return 1; }
+
+    log_info "正在下载 Snell 内核: ${url}"
+    if ! _snell_get_file "$url" "${tmpdir}/s.zip"; then
+        rm -rf "$tmpdir"
+        log_err "下载失败（请检查版本号 v${ver} 或网络连接）。"
+        return 1
+    fi
+    if [[ ! -s "${tmpdir}/s.zip" ]]; then
+        rm -rf "$tmpdir"
+        log_err "下载文件为空。"
+        return 1
+    fi
+    if ! unzip -tq "${tmpdir}/s.zip" >/dev/null 2>&1; then
+        rm -rf "$tmpdir"
+        log_err "压缩包完整性校验失败。"
+        return 1
+    fi
+    if ! unzip -oq "${tmpdir}/s.zip" -d "$tmpdir"; then
+        rm -rf "$tmpdir"
+        log_err "解压失败。"
+        return 1
+    fi
+    if [[ ! -s "${tmpdir}/snell-server" ]]; then
+        rm -rf "$tmpdir"
+        log_err "压缩包内未找到 snell-server 二进制。"
+        return 1
+    fi
+    chmod 755 "${tmpdir}/snell-server"
+
+    # 烟雾测试：提前暴露缺 gcompat / 架构不匹配 / 无法执行问题
+    out=$("${tmpdir}/snell-server" --help 2>&1) || rc=$?
+    if [[ "$rc" -eq 126 || "$rc" -eq 127 ]] || \
+       printf '%s' "$out" | grep -Eqi 'not found|cannot execute|Exec format error|Error loading shared library|GLIBC_'; then
+        rm -rf "$tmpdir"
+        log_err "snell-server 无法在当前环境运行（${out}）"
+        return 1
+    fi
+
+    if ! mv -f "${tmpdir}/snell-server" "$dst"; then
+        rm -rf "$tmpdir"
+        log_err "写入内核文件失败: ${dst}"
+        return 1
+    fi
+    chmod 755 "$dst"
+    rm -rf "$tmpdir"
+    return 0
+}
+
+_snell_rand_hex() {
+    od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'
+}
+
+_snell_valid_port() {
+    case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac
+    (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+}
+
+_snell_valid_psk() {
+    case "${1:-}" in ''|*[!A-Za-z0-9._~-]*) return 1 ;; esac
+    (( ${#1} >= 16 ))
+}
+
+_snell_valid_mode() {
+    case "${1:-}" in default|unshaped|unsafe-raw) return 0 ;; *) return 1 ;; esac
+}
+
+_snell_valid_pos_int() {
+    case "${1:-}" in ''|0|*[!0-9]*) return 1 ;; esac
+    return 0
+}
+
+_snell_valid_ipv4() {
+    case "${1:-}" in ''|*[!0-9.]*) return 1 ;; esac
+    printf '%s\n' "$1" | awk -F. '
+        NF != 4 { exit 1 }
+        {
+            for (i = 1; i <= 4; i++) {
+                if ($i == "" || $i + 0 < 0 || $i + 0 > 255) exit 1
+                if (length($i) > 1 && substr($i, 1, 1) == "0") exit 1
+            }
+        }'
+}
+
+_snell_valid_ipv6() {
+    case "${1:-}" in ''|*:*:*) ;; *) return 1 ;; esac
+    case "$1" in *[!0-9A-Fa-f:]*) return 1 ;; esac
+    return 0
+}
+
+_snell_ip_for_uri() {
+    case "$1" in
+        \[*\]) printf '%s' "$1" ;;
+        *:*)   printf '[%s]' "$1" ;;
+        *)     printf '%s' "$1" ;;
+    esac
+}
+
+_snell_port_in_use() {
+    local tp="$1"
+    if has_cmd ss; then
+        ss -lntu 2>/dev/null | awk -v p="$tp" '
+            NR > 1 && NF >= 5 {
+                addr = $5
+                sub(/.*:/, "", addr)
+                if (addr == p) { found = 1; exit }
+            }
+            END { exit !found }'
+    elif has_cmd netstat; then
+        netstat -lntu 2>/dev/null | awk -v p="$tp" '
+            NR > 2 && NF >= 4 {
+                addr = $4
+                sub(/.*:/, "", addr)
+                if (addr == p) { found = 1; exit }
+            }
+            END { exit !found }'
+    else
+        return 1
+    fi
+}
+
+_snell_ask() {
+    local prompt="$1" def="$2" varname="$3" validator="${4:-}"
+    if [[ "${SB_NONINTERACTIVE:-0}" == "1" ]]; then
+        printf -v "$varname" '%s' "$def"
+        return 0
+    fi
+    local i=0 ans=""
+    while true; do
+        if ! _fw_tty_read ans "${prompt} [${def}]: "; then
+            ans=""
+        fi
+        [[ -z "$ans" ]] && ans="$def"
+        if [[ -z "$validator" ]] || "$validator" "$ans"; then
+            printf -v "$varname" '%s' "$ans"
+            return 0
+        fi
+        i=$((i + 1))
+        log_warn "输入无效，请重试"
+        if (( i >= 5 )); then
+            log_err "输入错误次数过多"
+            return 1
+        fi
+    done
+}
+
+_snell_detect_ip() {
+    SNELL_PUB_V4=""
+    SNELL_PUB_V6=""
+    SNELL_SERVER_ADDR=""
+    local cand="" url=""
+    if [[ -n "${SB_HOST:-}" ]]; then
+        SNELL_SERVER_ADDR="$(_snell_strip_ctrl "$SB_HOST")"
+        SNELL_SERVER_ADDR="$(printf '%s' "$SNELL_SERVER_ADDR" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    fi
+    for url in https://api.ipify.org https://ipv4.icanhazip.com https://ifconfig.me; do
+        cand="$(_snell_get_text "$url" | tr -d ' \t\r\n' || true)"
+        if _snell_valid_ipv4 "$cand"; then
+            SNELL_PUB_V4="$cand"
+            break
+        fi
+    done
+    if [[ "${SNELL_NETMODE:-dual}" != "ipv4-only" ]]; then
+        for url in https://api64.ipify.org https://ipv6.icanhazip.com; do
+            cand="$(_snell_get_text "$url" | tr -d ' \t\r\n' || true)"
+            if _snell_valid_ipv6 "$cand"; then
+                SNELL_PUB_V6="$cand"
+                break
+            fi
+        done
+    fi
+    if [[ -z "$SNELL_SERVER_ADDR" ]]; then
+        if [[ -n "$SNELL_PUB_V4" ]]; then
+            SNELL_SERVER_ADDR="$SNELL_PUB_V4"
+        elif [[ -n "$SNELL_PUB_V6" ]]; then
+            SNELL_SERVER_ADDR="$SNELL_PUB_V6"
+        else
+            SNELL_SERVER_ADDR="<服务器IP>"
+        fi
+    fi
+}
+
+_snell_load_conf() {
+    [[ -s "$SNELL_CONF" ]] || return 1
+    SNELL_PORT="$(sed -n 's/^listen = [^,]*:\([0-9]*\).*/\1/p' "$SNELL_CONF" | head -n1)"
+    SNELL_PSK="$(sed -n 's/^psk = //p' "$SNELL_CONF" | head -n1)"
+    SNELL_MODE="$(sed -n 's/^mode = //p' "$SNELL_CONF" | head -n1)"
+    _snell_valid_mode "$SNELL_MODE" || SNELL_MODE="default"
+    local pref=""
+    pref="$(sed -n 's/^dns-ip-preference = //p' "$SNELL_CONF" | head -n1)"
+    case "$pref" in
+        prefer-ipv4|ipv4-only) SNELL_NETMODE="$pref" ;;
+        *)                     SNELL_NETMODE="dual" ;;
+    esac
+    return 0
+}
+
+# 安全解析 /etc/snell/.node，不直接 source 执行文件内容（与原 snell.sh 100% 兼容）
+_snell_load_node() {
+    SNELL_NAME=""
+    local nmode="" nport="" line="" val=""
+    if [[ -s "$SNELL_NODE" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line//$'\r'/}"
+            case "$line" in
+                NAME=\'*\')
+                    val="${line#NAME=\'}"
+                    val="${val%\'}"
+                    SNELL_NAME="$(printf '%s' "$val" | sed "s/'\\\\''/'/g")"
+                    ;;
+                NETMODE=\'*\')
+                    val="${line#NETMODE=\'}"
+                    nmode="${val%\'}"
+                    ;;
+                PORT=\'*\')
+                    val="${line#PORT=\'}"
+                    nport="${val%\'}"
+                    ;;
+            esac
+        done < "$SNELL_NODE"
+    fi
+    case "$nmode" in
+        dual|prefer-ipv4|ipv4-only) SNELL_NETMODE="$nmode" ;;
+    esac
+    [[ -z "$SNELL_PORT" && -n "$nport" ]] && SNELL_PORT="$nport"
+    [[ -z "$SNELL_NAME" ]] && SNELL_NAME="Snell-$(hostname 2>/dev/null || echo node)"
+    [[ -s "$SNELL_NODE" ]]
+}
+
+_snell_load_state() {
+    _snell_load_conf || return 1
+    _snell_load_node || true
+    return 0
+}
+
+_snell_netmode_label() {
+    case "${1:-dual}" in
+        prefer-ipv4) printf 'IPv4 优先（双栈监听，出口优先 IPv4）' ;;
+        ipv4-only)   printf '仅 IPv4（关闭 IPv6 监听与出口）' ;;
+        *)           printf '双栈自动（默认）' ;;
+    esac
+}
+
+_snell_netmode_listen() {
+    local m="$1" p="$2"
+    if [[ "$m" == "ipv4-only" ]]; then
+        printf '0.0.0.0:%s' "$p"
+    elif [[ -s /proc/net/if_inet6 ]]; then
+        printf '0.0.0.0:%s,[::]:%s' "$p" "$p"
+    else
+        printf '0.0.0.0:%s' "$p"
+    fi
+}
+
+_snell_netmode_pref() {
+    case "${1:-dual}" in
+        prefer-ipv4) printf 'prefer-ipv4' ;;
+        ipv4-only)   printf 'ipv4-only' ;;
+        *)           printf 'default' ;;
+    esac
+}
+
+_snell_write_conf() {
+    local l="" p="" safe_name=""
+    l="$(_snell_netmode_listen "$SNELL_NETMODE" "$SNELL_PORT")"
+    p="$(_snell_netmode_pref "$SNELL_NETMODE")"
+    safe_name="$(printf '%s' "$SNELL_NAME" | tr -d '\r\n' | sed "s/'/'\\\\''/g")"
+    mkdir -p "$SNELL_DIR"
+    chmod 700 "$SNELL_DIR"
+    cat > "$SNELL_CONF" <<EOF
+[snell-server]
+listen = ${l}
+psk = ${SNELL_PSK}
+mode = ${SNELL_MODE}
+dns-ip-preference = ${p}
+EOF
+    chmod 600 "$SNELL_CONF"
+    {
+        printf "NAME='%s'\n" "$safe_name"
+        printf "NETMODE='%s'\n" "$SNELL_NETMODE"
+        printf "PORT='%s'\n" "$SNELL_PORT"
+    } > "$SNELL_NODE"
+    chmod 600 "$SNELL_NODE"
+}
+
+_snell_write_service() {
+    if [[ "$SNELL_INIT" == "openrc" ]]; then
+        [[ -f "$SNELL_LOG" ]] || { touch "$SNELL_LOG" && chmod 600 "$SNELL_LOG"; }
+        cat > /etc/init.d/snell <<EOF
+#!/sbin/openrc-run
+description="snell v6"
+command="${SNELL_BIN}"
+command_args="-c ${SNELL_CONF}"
+command_background="yes"
+pidfile="/run/snell.pid"
+output_log="${SNELL_LOG}"
+error_log="${SNELL_LOG}"
+rc_ulimit="-n 65535"
+depend() { need net; }
+EOF
+        chmod +x /etc/init.d/snell
+        rc-update add snell default >/dev/null 2>&1 || true
+    else
+        cat > /etc/systemd/system/snell.service <<EOF
+[Unit]
+Description=snell v6
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=${SNELL_BIN} -c ${SNELL_CONF}
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload
+        systemctl enable snell >/dev/null 2>&1 || true
+    fi
+}
+
+_snell_svc() {
+    [[ -n "$SNELL_INIT" ]] || _snell_detect_init || return 1
+    if [[ "$SNELL_INIT" == "openrc" ]]; then
+        rc-service snell "$1" >/dev/null 2>&1
+    else
+        systemctl "$1" snell >/dev/null 2>&1
+    fi
+}
+
+_snell_running() {
+    [[ -n "$SNELL_INIT" ]] || _snell_detect_init || return 1
+    if [[ "$SNELL_INIT" == "openrc" ]]; then
+        rc-service snell status >/dev/null 2>&1
+    else
+        systemctl is-active --quiet snell 2>/dev/null
+    fi
+}
+
+# ---------- 系统级 IPv4 优先（100% 兼容 snell.sh 标记与恢复机制） ----------
+_snell_libc_is_musl() {
+    [[ -f /etc/alpine-release ]] && return 0
+    has_cmd ldd && ldd --version 2>&1 | grep -qi musl && return 0
+    return 1
+}
+
+_snell_ipv6_is_off() {
+    [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]] || return 1
+    [[ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" == "1" ]]
+}
+
+_snell_gai_rule_active() {
+    [[ -f "$SNELL_GAI_CONF" ]] || return 1
+    grep -Eq '^[[:space:]]*precedence[[:space:]]+::ffff:0:0/96[[:space:]]+100[[:space:]]*$' "$SNELL_GAI_CONF" 2>/dev/null
+}
+
+_snell_write_v6_mark() {
+    printf 'prev_netmode=%s\nsysctl=%s\n' "$1" "$2" > "$SNELL_V6_MARK"
+}
+
+_snell_force_ipv4only() {
+    _snell_load_state || return 0
+    SNELL_NETMODE="ipv4-only"
+    _snell_write_conf
+    _snell_svc restart || true
+}
+
+_snell_v6_off_apply() {
+    mkdir -p "$SNELL_DIR" || return 1
+    local prev="" ok=1 k=""
+    if [[ -e "$SNELL_V6_MARK" ]]; then
+        prev="$(sed -n 's/^prev_netmode=//p' "$SNELL_V6_MARK" 2>/dev/null | head -n1)"
+    fi
+    if [[ -z "$prev" ]]; then
+        if [[ -s "$SNELL_NODE" ]]; then
+            _snell_load_node || true
+            prev="${SNELL_NETMODE:-dual}"
+        else
+            prev="dual"
+        fi
+    fi
+    # 联动：Snell 先切仅 IPv4，保证即使系统 IPv6 关不掉，节点也走 IPv4
+    _snell_force_ipv4only
+    for k in net.ipv6.conf.all.disable_ipv6 net.ipv6.conf.default.disable_ipv6; do
+        sysctl -w "${k}=1" >/dev/null 2>&1 || ok=0
+    done
+    _snell_write_v6_mark "$prev" "$ok"
+    if (( ok == 1 )); then
+        mkdir -p "${SNELL_V6_SYSCTL_FILE%/*}" || true
+        cat > "$SNELL_V6_SYSCTL_FILE" <<EOF
+# Managed by snell.sh / mybox - musl ignores gai.conf; IPv4 preference via disabling IPv6
+net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+EOF
+        log_ok "已通过 sysctl 关闭系统 IPv6（$(_snell_ipv6_is_off && echo 已生效 || echo 待重启生效)）"
+        log_info "持久化配置：${SNELL_V6_SYSCTL_FILE}"
+    else
+        log_warn "sysctl 写入失败：LXC 容器通常将 /proc/sys 挂为只读，无法在容器内关闭系统 IPv6。"
+        log_info "Snell 已切为仅 IPv4，节点连接不受影响。"
+        log_info "curl ip.sb 仍返回 IPv6 由宿主网络栈决定，容器内有解需在宿主机关闭 IPv6。"
+    fi
+    return 0
+}
+
+_snell_v6_off_restore() {
+    if [[ ! -e "$SNELL_V6_MARK" ]]; then
+        log_info "系统 IPv6 设置未由本脚本修改。"
+        return 0
+    fi
+    local prev="" sc="" k=""
+    prev="$(sed -n 's/^prev_netmode=//p' "$SNELL_V6_MARK" 2>/dev/null | head -n1)"
+    sc="$(sed -n 's/^sysctl=//p' "$SNELL_V6_MARK" 2>/dev/null | tail -n1)"
+    case "$prev" in dual|prefer-ipv4|ipv4-only) ;; *) prev="dual" ;; esac
+    if [[ "$sc" == "1" ]]; then
+        rm -f "$SNELL_V6_SYSCTL_FILE"
+        for k in net.ipv6.conf.all.disable_ipv6 net.ipv6.conf.default.disable_ipv6; do
+            sysctl -w "${k}=0" >/dev/null 2>&1 || true
+        done
+        log_ok "已恢复系统 IPv6。"
+    fi
+    if _snell_load_state; then
+        SNELL_NETMODE="$prev"
+        _snell_write_conf
+        _snell_svc restart || true
+        log_ok "已恢复 Snell 网络模式：$(_snell_netmode_label "$SNELL_NETMODE")"
+    fi
+    rm -f "$SNELL_V6_MARK"
+}
+
+_snell_gai_apply() {
+    if _snell_libc_is_musl; then
+        _snell_v6_off_apply
+        return $?
+    fi
+    mkdir -p "$SNELL_DIR" || return 1
+    if [[ ! -e "$SNELL_GAI_MARK" ]]; then
+        if [[ -f "$SNELL_GAI_CONF" ]]; then
+            cp -p "$SNELL_GAI_CONF" "$SNELL_GAI_BAK" || return 1
+            printf 'existed\n' > "$SNELL_GAI_MARK"
+        else
+            rm -f "$SNELL_GAI_BAK"
+            printf 'created\n' > "$SNELL_GAI_MARK"
+        fi
+    fi
+    if grep -Eq '^[[:space:]]*#[[:space:]]*precedence[[:space:]]+::ffff:0:0/96' "$SNELL_GAI_CONF" 2>/dev/null; then
+        sed -i -E 's/^[[:space:]]*#[[:space:]]*(precedence[[:space:]]+::ffff:0:0\/96)/\1/' "$SNELL_GAI_CONF"
+    elif ! _snell_gai_rule_active; then
+        printf '\n# snell.sh: prefer IPv4 over IPv6\nprecedence ::ffff:0:0/96  100\n' >> "$SNELL_GAI_CONF"
+    fi
+    if _snell_gai_rule_active; then
+        log_ok "系统级 IPv4 优先已启用（${SNELL_GAI_CONF}）"
+        return 0
+    else
+        log_warn "写入后校验失败，请手动检查 ${SNELL_GAI_CONF}"
+        return 1
+    fi
+}
+
+_snell_gai_restore() {
+    if _snell_libc_is_musl; then
+        _snell_v6_off_restore
+        return $?
+    fi
+    if [[ ! -e "$SNELL_GAI_MARK" ]]; then
+        log_info "系统 IPv4 优先未由本脚本启用。"
+        return 0
+    fi
+    if grep -q '^existed$' "$SNELL_GAI_MARK" 2>/dev/null && [[ -f "$SNELL_GAI_BAK" ]]; then
+        cp -p "$SNELL_GAI_BAK" "$SNELL_GAI_CONF" || return 1
+        log_ok "已恢复原始 ${SNELL_GAI_CONF}"
+    else
+        rm -f "$SNELL_GAI_CONF"
+        log_ok "已移除 IPv4 优先规则（删除本脚本创建的 ${SNELL_GAI_CONF}）"
+    fi
+    rm -f "$SNELL_GAI_MARK" "$SNELL_GAI_BAK"
+}
+
+_snell_gai_status_text() {
+    if _snell_libc_is_musl; then
+        if _snell_ipv6_is_off; then
+            printf '已启用（sysctl 关闭 IPv6）'
+        elif [[ -e "$SNELL_V6_MARK" ]]; then
+            printf 'Snell 已切仅 IPv4；系统 IPv6 关不掉（容器只读）'
+        else
+            printf '未启用（musl 无 gai.conf，可 sysctl 关闭 IPv6）'
+        fi
+    elif _snell_gai_rule_active; then
+        printf '已启用（gai.conf IPv4 优先）'
+    else
+        printf '未启用（系统默认）'
+    fi
+}
+
+# ---------- 旧版 snell.sh 检测与无缝迁移 ----------
+_snell_file_is_legacy() {
+    local f="$1"
+    [[ -f "$f" && ! -L "$f" ]] || return 1
+    grep -Eq 'snell-lite|a1195992737/snell-v6|snell-server\.conf' "$f" 2>/dev/null
+}
+
+_snell_is_legacy_cmd() {
+    local inst_real=""
+    inst_real="$(readlink -f "$INSTALL_BIN" 2>/dev/null || echo "$INSTALL_BIN")"
+    local f
+    for f in "$SNELL_SHORTCUT_BIN" "$SNELL_ALT_BIN"; do
+        if _snell_file_is_legacy "$f"; then
+            return 0
+        fi
+        if [[ -L "$f" ]]; then
+            local target=""
+            target="$(readlink -f "$f" 2>/dev/null || true)"
+            if [[ -n "$target" && "$target" != "$inst_real" ]] && _snell_file_is_legacy "$target"; then
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+# 同步 snell 快捷命令并无缝迁移旧版独立 snell.sh（绝不中断运行中的 snell 服务）
+_sync_snell_shortcuts() {
+    [[ -x "$INSTALL_BIN" ]] || return 0
+    local migrated=0 backed_up=0 inst_real=""
+    inst_real="$(readlink -f "$INSTALL_BIN" 2>/dev/null || echo "$INSTALL_BIN")"
+
+    # 1. 处理 /usr/local/bin/snell（及非 root 自定义前缀下的 snell）
+    if _snell_file_is_legacy "$SNELL_SHORTCUT_BIN"; then
+        if is_root; then
+            cp -p "$SNELL_SHORTCUT_BIN" "$SNELL_LEGACY_BAK" 2>/dev/null && backed_up=1 || true
+        fi
+        ln -sf "$INSTALL_BIN" "$SNELL_SHORTCUT_BIN" 2>/dev/null && migrated=1
+    elif [[ ! -e "$SNELL_SHORTCUT_BIN" && ! -L "$SNELL_SHORTCUT_BIN" ]]; then
+        ln -sf "$INSTALL_BIN" "$SNELL_SHORTCUT_BIN" 2>/dev/null || true
+    elif [[ -L "$SNELL_SHORTCUT_BIN" ]]; then
+        local sn_target="" sn_real=""
+        sn_target="$(readlink "$SNELL_SHORTCUT_BIN" 2>/dev/null || true)"
+        sn_real="$(readlink -f "$SNELL_SHORTCUT_BIN" 2>/dev/null || true)"
+        if [[ "$sn_real" != "$inst_real" ]] && \
+           { [[ "$sn_target" == *snell* || "$sn_target" == *mybox* || ! -e "$SNELL_SHORTCUT_BIN" ]] || _snell_file_is_legacy "$sn_real"; }; then
+            ln -sf "$INSTALL_BIN" "$SNELL_SHORTCUT_BIN" 2>/dev/null && migrated=1
+        fi
+    fi
+
+    # 2. 若旧版 snell.sh 同时安装了 /usr/bin/snell 副本，也同步切换为软链
+    if [[ "$SNELL_ALT_BIN" != "$SNELL_SHORTCUT_BIN" ]]; then
+        if _snell_file_is_legacy "$SNELL_ALT_BIN"; then
+            if is_root && (( ! backed_up )) && [[ ! -f "$SNELL_LEGACY_BAK" ]]; then
+                cp -p "$SNELL_ALT_BIN" "$SNELL_LEGACY_BAK" 2>/dev/null || true
+            fi
+            ln -sf "$INSTALL_BIN" "$SNELL_ALT_BIN" 2>/dev/null && migrated=1
+        elif [[ -L "$SNELL_ALT_BIN" ]]; then
+            local alt_real=""
+            alt_real="$(readlink -f "$SNELL_ALT_BIN" 2>/dev/null || true)"
+            if [[ "$alt_real" != "$inst_real" ]] && { [[ ! -e "$SNELL_ALT_BIN" ]] || _snell_file_is_legacy "$alt_real"; }; then
+                ln -sf "$INSTALL_BIN" "$SNELL_ALT_BIN" 2>/dev/null && migrated=1
+            fi
+        fi
+    fi
+
+    if (( migrated )); then
+        log_ok "已自动将旧版 snell.sh 无缝迁移至 ${TOOL_NAME} (${INSTALL_BIN})！"
+        if [[ -s "$SNELL_CONF" ]]; then
+            log_info "原有节点配置 (${SNELL_CONF} / ${SNELL_NODE}) 与运行中的 snell 服务均已完整保留。"
+        fi
+    fi
+}
+
+snell_migrate_legacy() {
+    if ! is_root; then
+        log_err "迁移快捷命令需要 root 权限运行。"
+        return 1
+    fi
+    print_section "无缝迁移旧版 snell.sh 到 mybox"
+    if [[ ! -x "$INSTALL_BIN" ]]; then
+        install_shortcut || return 1
+    fi
+    local had_legacy=0
+    _snell_is_legacy_cmd && had_legacy=1
+    _sync_snell_shortcuts
+
+    # 确保 snell 指向 mb（不覆盖非本脚本的第三方二进制）
+    if [[ ! -e "$SNELL_SHORTCUT_BIN" || -L "$SNELL_SHORTCUT_BIN" ]] || _snell_file_is_legacy "$SNELL_SHORTCUT_BIN"; then
+        ln -sf "$INSTALL_BIN" "$SNELL_SHORTCUT_BIN"
+    fi
+
+    if (( had_legacy )); then
+        log_ok "迁移完成！原脚本已备份至 ${SNELL_LEGACY_BAK}。"
+    else
+        log_ok "快捷命令已就绪: snell -> ${INSTALL_BIN}"
+    fi
+
+    if _snell_load_state; then
+        local st="未运行"
+        _snell_running && st="${C_GREEN}运行中（全程未中断）${C_RESET}"
+        print_kv "服务状态:" "$st"
+        print_kv "节点名称:" "$SNELL_NAME"
+        print_kv "监听端口:" "TCP ${SNELL_PORT}"
+        print_kv "协议模式:" "$SNELL_MODE"
+        print_kv "网络模式:" "$(_snell_netmode_label "$SNELL_NETMODE")"
+        print_kv "IPv4优先:" "$(_snell_gai_status_text)"
+    else
+        log_info "当前尚未安装 Snell v6 节点，可运行 snell install 或在面板中安装。"
+    fi
+}
+
+# ---------- 客户端配置输出与业务操作 ----------
+_snell_print_clients() {
+    local c_name="$1" c_ip="$2" c_port="$3" c_psk="$4" c_mode="$5"
+    local uri_ip="" y_name="" y_psk="" j_name="" j_ip="" j_psk="" u_name="" surge_extra=""
+    local sb_json="" v2_json="" v2_b64=""
+
+    uri_ip="$(_snell_ip_for_uri "$c_ip")"
+    y_name="$(_snell_yaml_quote "$c_name")"
+    y_psk="$(_snell_yaml_quote "$c_psk")"
+    j_name="$(_snell_json_escape "$c_name")"
+    j_ip="$(_snell_json_escape "$c_ip")"
+    j_psk="$(_snell_json_escape "$c_psk")"
+    u_name="$(_snell_url_encode "$c_name")"
+    [[ "$c_mode" != "default" ]] && surge_extra=", mode=${c_mode}"
+
+    printf '  %bSurge（需支持 Snell v6）%b\n' "$C_BOLD" "$C_RESET"
+    printf '  %s = snell, %s, %s, psk=%s, version=6%s\n' "$c_name" "$c_ip" "$c_port" "$c_psk" "$surge_extra"
+
+    printf '\n  %bClash / Mihomo%b\n' "$C_BOLD" "$C_RESET"
+    printf '  - {name: "%s", type: snell, server: %s, port: %s, psk: "%s", version: 6, mode: %s, udp: true, reuse: true}\n' \
+        "$y_name" "$c_ip" "$c_port" "$y_psk" "$c_mode"
+
+    printf '\n  %bThrone%b\n' "$C_BOLD" "$C_RESET"
+    printf '  snell://%s@%s:%s?version=6&mode=%s&reuse=1#%s\n' \
+        "$c_psk" "$uri_ip" "$c_port" "$c_mode" "$u_name"
+
+    sb_json="$(printf '{"type":"snell","tag":"%s","server":"%s","server_port":%s,"version":6,"psk":"%s","mode":"%s","reuse":true}' \
+        "$j_name" "$j_ip" "$c_port" "$j_psk" "$c_mode")"
+    v2_json="$(printf '{"ConfigType":13,"CoreType":24,"ConfigVersion":4,"Remarks":"%s","CustomOutboundObj":%s}' \
+        "$j_name" "$sb_json")"
+
+    printf '\n  %bV2rayN%b\n' "$C_BOLD" "$C_RESET"
+    if v2_b64="$(printf '%s' "$v2_json" | _snell_b64_urlsafe)"; then
+        printf '  v2rayn://snell/%s\n' "$v2_b64"
+    else
+        log_warn "未找到 base64 命令，跳过 V2rayN 链接生成"
+    fi
+
+    printf '\n  %bsing-box（outbound JSON）%b\n' "$C_BOLD" "$C_RESET"
+    printf '  %s\n' "$sb_json"
+}
+
+snell_show_info() {
+    if ! _snell_load_state; then
+        log_warn "尚未安装 Snell v6（未找到 ${SNELL_CONF}）。"
+        return 0
+    fi
+    _snell_detect_ip
+    local st="未运行"
+    _snell_running && st="${C_GREEN}运行中${C_RESET}" || st="${C_RED}未运行${C_RESET}"
+
+    print_line "=" 60
+    printf '  %bSnell v6 节点概览%b\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
+    print_line "-" 60
+    printf '  服务状态 : %b\n' "$st"
+    printf '  节点名称 : %s\n' "$SNELL_NAME"
+    printf '  监听端口 : %s\n' "$SNELL_PORT"
+    printf '  PSK      : %s\n' "$SNELL_PSK"
+    printf '  协议模式 : %s\n' "$SNELL_MODE"
+    printf '  网络模式 : %s\n' "$(_snell_netmode_label "$SNELL_NETMODE")"
+    printf '  IPv4优先 : %s\n' "$(_snell_gai_status_text)"
+    [[ -n "$SNELL_PUB_V4" ]] && printf '  公网 IPv4: %s\n' "$SNELL_PUB_V4"
+    [[ -n "$SNELL_PUB_V6" ]] && printf '  公网 IPv6: %s\n' "$SNELL_PUB_V6"
+    [[ -n "${SB_HOST:-}" ]] && printf '  指定地址 : %s\n' "$SNELL_SERVER_ADDR"
+    print_line "-" 60
+    _snell_print_clients "$SNELL_NAME" "$SNELL_SERVER_ADDR" "$SNELL_PORT" "$SNELL_PSK" "$SNELL_MODE"
+    print_line "=" 60
+    log_info "请确认系统防火墙与云厂商安全组已放行 TCP ${SNELL_PORT}"
+    if _fw_nft_active; then
+        log_info "检测到隐身防火墙已启用，如需对白名单 IP/ASN 放行端口 ${SNELL_PORT}，可前往 mb fw 配置。"
+    fi
+}
+
+snell_show_system_ipv4() {
+    print_line "=" 60
+    printf '  %b系统级 IPv4 优先%b\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
+    print_line "-" 60
+    printf '  当前状态 : %s\n' "$(_snell_gai_status_text)"
+    if _snell_libc_is_musl; then
+        printf '  sysctl   : %s\n' "$SNELL_V6_SYSCTL_FILE"
+    else
+        printf '  配置文件 : %s\n' "$SNELL_GAI_CONF"
+    fi
+    print_line "-" 60
+    if _snell_libc_is_musl; then
+        log_info "musl 不读 gai.conf；启用时会把 Snell 切为仅 IPv4，并尝试 sysctl 关闭系统 IPv6。"
+        if ! _snell_ipv6_is_off; then
+            log_warn "若处于 LXC 容器，/proc/sys 多为只读，系统 IPv6 可能关不掉。"
+            log_info "此时 Snell 已仅 IPv4，节点不受影响；curl ip.sb 返回 IPv6 需在宿主机关闭 IPv6。"
+        fi
+    elif _snell_gai_rule_active; then
+        log_info "已生效：系统会优先用 IPv4 连接同时具备 A/AAAA 记录的域名。"
+        log_info "验证：curl ip.sb 应返回 IPv4；curl -6 ip.sb 可强制 IPv6 作对照。"
+    else
+        log_info "当前使用系统默认地址选择（多数 glibc 系统 IPv6 优先）。"
+    fi
+}
+
+_snell_input_params() {
+    local def_port="${SB_PORT:-}" def_psk="${SB_PSK:-}" def_mode="${SB_MODE:-default}" def_name="${SB_NAME:-}"
+    _snell_valid_port "$def_port" || def_port=$(( $(od -An -tu2 -N2 /dev/urandom | tr -d ' \n') % 40000 + 20000 ))
+    _snell_valid_psk "$def_psk" || def_psk="$(_snell_rand_hex 16)"
+    _snell_valid_mode "$def_mode" || def_mode="default"
+    case "${SB_NETMODE:-}" in
+        dual|prefer-ipv4|ipv4-only) SNELL_NETMODE="$SB_NETMODE" ;;
+        *)                          SNELL_NETMODE="dual" ;;
+    esac
+    [[ -z "$def_name" ]] && def_name="Snell-$(hostname 2>/dev/null || echo node)"
+
+    _snell_ask "Snell 监听端口" "$def_port" SNELL_PORT _snell_valid_port || return 1
+    _snell_ask "Snell PSK(16位以上字母数字)" "$def_psk" SNELL_PSK _snell_valid_psk || return 1
+    _snell_ask "节点名称" "$def_name" SNELL_NAME "" || return 1
+    SNELL_MODE="$def_mode"
+    _snell_port_in_use "$SNELL_PORT" && log_warn "端口 ${SNELL_PORT} 已被占用，请确认"
+    return 0
+}
+
+snell_install() {
+    _snell_env_check || return 1
+    _snell_ensure_deps || return 1
+    _snell_input_params || return 1
+    mkdir -p "$SNELL_DIR" && chmod 700 "$SNELL_DIR"
+    _snell_fetch_core_to "${SB_VER:-$SNELL_VER_DEF}" "$SNELL_BIN" || return 1
+    _snell_write_conf
+    _snell_write_service
+    _snell_svc stop || true
+    sleep 1
+    _snell_svc start || true
+    sleep 2
+    if ! _snell_running; then
+        if [[ "$SNELL_INIT" == "openrc" ]]; then
+            tail -n 20 "$SNELL_LOG" 2>/dev/null || true
+        else
+            journalctl -u snell -n 20 --no-pager 2>/dev/null || true
+        fi
+        log_err "Snell 启动失败；可运行 ${SNELL_BIN} --help 核对 v6 配置项。"
+        return 1
+    fi
+    _sync_snell_shortcuts
+    log_ok "Snell v6 安装完成！"
+    snell_show_info
+}
+
+snell_change_port() {
+    _snell_env_check || return 1
+    if ! _snell_load_state; then
+        log_err "尚未安装 Snell v6。"
+        return 1
+    fi
+    local oldp="$SNELL_PORT" def_p="$SNELL_PORT" def_psk="$SNELL_PSK" def_name="$SNELL_NAME" def_mode="$SNELL_MODE"
+    if [[ "${SB_NONINTERACTIVE:-0}" == "1" ]]; then
+        _snell_valid_port "${SB_PORT:-}" && def_p="$SB_PORT"
+        _snell_valid_psk "${SB_PSK:-}" && def_psk="$SB_PSK"
+        [[ -n "${SB_NAME:-}" ]] && def_name="$SB_NAME"
+        _snell_valid_mode "${SB_MODE:-}" && def_mode="$SB_MODE"
+    fi
+    _snell_ask "Snell 监听端口" "$def_p" SNELL_PORT _snell_valid_port || return 1
+    _snell_ask "Snell PSK(16位以上字母数字)" "$def_psk" SNELL_PSK _snell_valid_psk || return 1
+    _snell_ask "节点名称" "$def_name" SNELL_NAME "" || return 1
+    _snell_ask "协议模式 (default/unshaped/unsafe-raw)" "$def_mode" SNELL_MODE _snell_valid_mode || return 1
+
+    if [[ "$SNELL_PORT" != "$oldp" ]] && _snell_port_in_use "$SNELL_PORT"; then
+        log_warn "端口 ${SNELL_PORT} 已被占用，请确认"
+    fi
+    _snell_write_conf
+    _snell_svc restart || true
+    sleep 2
+    if _snell_running; then
+        log_ok "已应用新配置"
+        snell_show_info
+    else
+        log_err "重启失败，请运行 snell log 查看日志。"
+        return 1
+    fi
+}
+
+snell_network() {
+    _snell_env_check || return 1
+    if ! _snell_load_state; then
+        log_warn "尚未安装 Snell v6。"
+        return 0
+    fi
+    local new_mode="${1:-}" c=""
+    if [[ -n "$new_mode" ]]; then
+        case "$new_mode" in
+            1|dual)        new_mode="dual" ;;
+            2|prefer-ipv4) new_mode="prefer-ipv4" ;;
+            3|ipv4-only)   new_mode="ipv4-only" ;;
+            *) log_err "无效网络模式: ${new_mode}（可选 dual | prefer-ipv4 | ipv4-only）"; return 1 ;;
+        esac
+    else
+        print_section "Snell 网络模式设置"
+        printf '  当前模式 : %s\n\n' "$(_snell_netmode_label "$SNELL_NETMODE")"
+        printf '  %b1.%b 双栈自动（同时监听 IPv4 + IPv6）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b2.%b IPv4 优先（双栈监听，出口优先 IPv4）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b3.%b 仅 IPv4（关闭 IPv6 监听与出口）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b0.%b 返回\n' "$C_CYAN" "$C_RESET"
+        print_line "-" 52
+        _fw_tty_read c "请选择 [0-3]: " || c="0"
+        c="$(_sys_trim "$c")"
+        case "$c" in
+            1) new_mode="dual" ;;
+            2) new_mode="prefer-ipv4" ;;
+            3) new_mode="ipv4-only" ;;
+            0|'') return 0 ;;
+            *) log_warn "无效选项"; return 1 ;;
+        esac
+    fi
+
+    if [[ "$new_mode" == "$SNELL_NETMODE" ]]; then
+        log_ok "网络模式未变化：$(_snell_netmode_label "$SNELL_NETMODE")"
+        return 0
+    fi
+    if [[ -e "$SNELL_V6_MARK" && "$new_mode" != "ipv4-only" ]] && _snell_ipv6_is_off; then
+        log_warn "当前系统级 IPv6 仍由 snell ipv4-on 关闭，切回双栈前建议先执行 snell ipv4-off"
+    fi
+    SNELL_NETMODE="$new_mode"
+    if [[ -e "$SNELL_V6_MARK" ]]; then
+        local sc=""
+        sc="$(sed -n 's/^sysctl=//p' "$SNELL_V6_MARK" 2>/dev/null | tail -n1)"
+        _snell_write_v6_mark "$SNELL_NETMODE" "${sc:-0}"
+    fi
+    _snell_write_conf
+    _snell_svc restart || true
+    sleep 2
+    if _snell_running; then
+        log_ok "已切换为: $(_snell_netmode_label "$SNELL_NETMODE")"
+    else
+        log_warn "重启失败，请运行 snell log 查看日志。"
+        return 1
+    fi
+}
+
+snell_system_ipv4() {
+    _snell_env_check || return 1
+    print_section "系统级 IPv4 优先"
+    printf '  当前状态 : %s\n\n' "$(_snell_gai_status_text)"
+    if _snell_libc_is_musl; then
+        printf '  %b1.%b 启用（Snell 切仅IPv4 + sysctl 关闭 IPv6）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b2.%b 恢复原状\n' "$C_CYAN" "$C_RESET"
+    else
+        printf '  %b1.%b 启用 IPv4 优先（写入 /etc/gai.conf）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b2.%b 恢复系统默认\n' "$C_CYAN" "$C_RESET"
+    fi
+    printf '  %b0.%b 返回\n' "$C_CYAN" "$C_RESET"
+    print_line "-" 52
+    local c=""
+    _fw_tty_read c "请选择 [0-2]: " || c="0"
+    c="$(_sys_trim "$c")"
+    case "$c" in
+        1) _snell_gai_apply ;;
+        2) _snell_gai_restore ;;
+        0|'') return 0 ;;
+        *) log_warn "无效选项"; return 1 ;;
+    esac
+    snell_show_system_ipv4
+}
+
+snell_restart() {
+    _snell_env_check || return 1
+    if [[ ! -s "$SNELL_CONF" ]]; then
+        log_err "尚未安装 Snell v6。"
+        return 1
+    fi
+    _snell_svc restart || true
+    sleep 2
+    if _snell_running; then
+        log_ok "Snell 服务已重启。"
+    else
+        log_err "重启失败，请运行 snell log 查看日志。"
+        return 1
+    fi
+}
+
+snell_log() {
+    _snell_env_check || return 1
+    local n="${1:-40}"
+    _snell_valid_pos_int "$n" || n=40
+    if [[ "$SNELL_INIT" == "openrc" ]]; then
+        tail -n "$n" "$SNELL_LOG" 2>/dev/null || log_warn "暂无日志 (${SNELL_LOG})"
+    else
+        journalctl -u snell -n "$n" --no-pager
+    fi
+}
+
+snell_update() {
+    _snell_env_check || return 1
+    if [[ ! -x "$SNELL_BIN" ]]; then
+        log_err "尚未安装 Snell v6。"
+        return 1
+    fi
+    local target_ver="${1:-${SB_VER:-$SNELL_VER_DEF}}"
+    local new_bin="${SNELL_DIR}/snell-server.new.$$"
+    _snell_fetch_core_to "$target_ver" "$new_bin" || return 1
+    if ! cp -f "$SNELL_BIN" "${SNELL_BIN}.bak"; then
+        rm -f "$new_bin"
+        log_err "备份旧内核失败。"
+        return 1
+    fi
+    if ! mv -f "$new_bin" "$SNELL_BIN"; then
+        rm -f "$new_bin"
+        log_err "替换内核失败。"
+        return 1
+    fi
+    chmod 755 "$SNELL_BIN"
+    _snell_svc restart || true
+    sleep 2
+    if _snell_running; then
+        rm -f "${SNELL_BIN}.bak"
+        log_ok "Snell 内核已更新至 v${target_ver}。"
+    else
+        mv -f "${SNELL_BIN}.bak" "$SNELL_BIN"
+        _snell_svc restart || true
+        log_err "新版本启动失败，已自动回滚至旧内核。"
+        return 1
+    fi
+}
+
+snell_uninstall() {
+    _snell_env_check || return 1
+    if [[ "${SB_NONINTERACTIVE:-0}" != "1" ]]; then
+        local c=""
+        _fw_tty_read c "确认卸载 Snell v6 及 /etc/snell 全部配置？[y/N]: " || c=""
+        case "$c" in
+            y|Y|yes|YES) ;;
+            *) log_info "已取消卸载。"; return 0 ;;
+        esac
+    fi
+    # 全程离线卸载，不发起网络请求
+    _snell_gai_restore || true
+    _snell_svc stop || true
+    if [[ "$SNELL_INIT" == "openrc" ]]; then
+        rc-update del snell default >/dev/null 2>&1 || true
+        rm -f /etc/init.d/snell
+    else
+        systemctl disable snell >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/snell.service
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+    rm -rf "$SNELL_DIR"
+    log_ok "Snell v6 卸载完成（系统 IPv4 优先设置已清理；防火墙未由本模块修改）。"
+    log_info "mybox 快捷命令 (mb / snell) 已保留；如需移除快捷命令请执行 mb uninstall。"
+}
+
+_snell_show_dashboard() {
+    local init_label="未知" installed=0 st_line="${C_GRAY}未安装${C_RESET}"
+    if _snell_detect_init; then
+        init_label="$SNELL_INIT"
+    fi
+    if _snell_load_state; then
+        installed=1
+        if _snell_running; then
+            st_line="${C_GREEN}运行中${C_RESET}"
+        else
+            st_line="${C_RED}未运行${C_RESET}"
+        fi
+    fi
+
+    printf '%b╔══════════════════════════════════════════════════════════╗%b\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
+    printf '%b║         Snell v6 代理节点管理面板 (mybox v%s)         ║%b\n' "${C_BOLD}${C_CYAN}" "${TOOL_VERSION}" "$C_RESET"
+    printf '%b╚══════════════════════════════════════════════════════════╝%b\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
+    printf '  服务状态  : %b    初始化系统: %s\n' "$st_line" "$init_label"
+    if (( installed )); then
+        printf '  节点名称  : %b%s%b\n' "$C_BOLD" "$SNELL_NAME" "$C_RESET"
+        printf '  监听端口  : %bTCP %s%b    协议模式: %s\n' "$C_BOLD" "$SNELL_PORT" "$C_RESET" "$SNELL_MODE"
+        printf '  网络模式  : %s\n' "$(_snell_netmode_label "$SNELL_NETMODE")"
+    else
+        printf '  节点配置  : %b尚未安装（选 2 一键安装 Snell v6）%b\n' "$C_GRAY" "$C_RESET"
+    fi
+    printf '  IPv4 优先 : %s\n' "$(_snell_gai_status_text)"
+    printf '  快捷命令  : %bmb snell%b / %bsnell%b\n' "$C_GREEN" "$C_RESET" "$C_GREEN" "$C_RESET"
+    if _snell_is_legacy_cmd; then
+        printf '  %b⚠ 检测到旧版独立 snell.sh，建议选 10 一键无缝迁移至 mybox%b\n' "$C_YELLOW" "$C_RESET"
+    fi
+    print_line "-" 60
+}
+
+snell_menu() {
+    local standalone="${1:-}" ch=""
+    while true; do
+        [[ -t 1 ]] && clear 2>/dev/null || true
+        _snell_show_dashboard
+        printf '  %b1.%b  查看节点与客户端配置 (Surge / Clash / Throne / V2rayN / sing-box)\n' "$C_CYAN" "$C_RESET"
+        printf '  %b2.%b  安装 / 重装 Snell v6\n' "$C_CYAN" "$C_RESET"
+        printf '  %b3.%b  修改端口 / PSK / 名称 / 协议模式\n' "$C_CYAN" "$C_RESET"
+        printf '  %b4.%b  重启 Snell 服务\n' "$C_CYAN" "$C_RESET"
+        printf '  %b5.%b  查看运行日志\n' "$C_CYAN" "$C_RESET"
+        printf '  %b6.%b  更新 Snell 内核（失败自动回滚）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b7.%b  网络模式（双栈 / IPv4优先 / 仅IPv4）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b8.%b  系统级 IPv4 优先（gai.conf / Alpine sysctl）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b9.%b  %b卸载 Snell v6%b\n' "$C_RED" "$C_RESET" "$C_YELLOW" "$C_RESET"
+        printf '  %b10.%b 无缝迁移旧版 snell.sh 到 mybox\n' "$C_CYAN" "$C_RESET"
+        print_line "-" 60
+        if [[ "$standalone" == "standalone" ]]; then
+            printf '  %bm.%b  切换到 mybox 完整主菜单\n' "$C_CYAN" "$C_RESET"
+            printf '  %b0.%b  退出\n' "$C_CYAN" "$C_RESET"
+        else
+            printf '  %b0.%b  返回主菜单\n' "$C_CYAN" "$C_RESET"
+        fi
+        print_line "-" 60
+
+        if ! _fw_tty_read ch "请输入选项编号并回车: "; then
+            printf '\n'
+            return 0
+        fi
+        ch="$(_sys_trim "$ch")"
+
+        case "$ch" in
+            1)  snell_show_info; press_enter ;;
+            2)  snell_install; press_enter ;;
+            3)  snell_change_port; press_enter ;;
+            4)  snell_restart; press_enter ;;
+            5)  snell_log; press_enter ;;
+            6)  snell_update; press_enter ;;
+            7)  snell_network; press_enter ;;
+            8)  snell_system_ipv4; press_enter ;;
+            9)  snell_uninstall; press_enter ;;
+            10) snell_migrate_legacy; press_enter ;;
+            m|M)
+                if [[ "$standalone" == "standalone" ]]; then
+                    main_menu
+                    return 0
+                fi
+                ;;
+            0|q|Q|exit)
+                return 0
+                ;;
+            "")
+                continue
+                ;;
+            *)
+                log_warn "无效选项: ${ch}"
+                sleep 1
+                ;;
+        esac
+    done
+}
+
+snell_cli_usage() {
+    cat <<EOF
+Snell v6 代理节点管理（兼容原 snell-v6 / snell.sh 全部命令与环境变量）
+
+交互式面板:
+  snell                    直接进入 Snell v6 管理面板（非交互模式自动安装或显示节点）
+  mb snell                 同上（也可在 mb 主菜单选 5）
+
+常用子命令:
+  snell install            安装 Snell v6（支持 Alpine OpenRC / Debian / Ubuntu systemd）
+  snell info               查看节点概览与全客户端配置 (Surge/Clash/Throne/V2rayN/sing-box)
+  snell status             查看 Snell 状态面板
+  snell port               修改监听端口 / PSK / 节点名 / 协议模式
+  snell restart            重启 Snell 服务
+  snell log [n]            查看最近 n 行日志（默认 40）
+  snell update [ver]       更新 Snell 内核（默认 v${SNELL_VER_DEF}，失败自动回滚）
+  snell network [mode]     切换网络模式 (dual | prefer-ipv4 | ipv4-only)
+  snell ipv4               系统级 IPv4 优先菜单
+  snell ipv4-on            启用系统级 IPv4 优先 (glibc gai.conf / musl sysctl)
+  snell ipv4-off           恢复系统级 IPv4 默认设置
+  snell migrate            将旧版独立 snell.sh 无缝迁移至 mybox（不中断服务）
+  snell uninstall          离线卸载 Snell v6 及 /etc/snell 配置
+
+兼容原 snell.sh 环境变量（支持非交互部署）:
+  SB_PORT=...              监听端口 (1-65535)
+  SB_PSK=...               PSK (16 位以上 [A-Za-z0-9._~-])
+  SB_NAME=...              节点名称
+  SB_HOST=...              自定义节点地址 (IP 或 DDNS 域名)
+  SB_MODE=default          协议模式 (default | unshaped | unsafe-raw)
+  SB_NETMODE=dual          网络模式 (dual | prefer-ipv4 | ipv4-only)
+  SB_VER=${SNELL_VER_DEF}             内核版本
+  SB_NONINTERACTIVE=1      非交互模式
+EOF
+}
+
+_dispatch_snell_cmd() {
+    if (( $# == 0 )); then
+        snell_menu
+        return $?
+    fi
+    local ssub="$1"
+    shift || true
+    case "$ssub" in
+        menu|面板)          snell_menu ;;
+        status|状态)        _snell_show_dashboard ;;
+        install|安装)       snell_install ;;
+        info|节点|查看)     snell_show_info ;;
+        port|改端口)        snell_change_port ;;
+        restart|重启)       snell_restart ;;
+        log|日志)           snell_log "${1:-40}" ;;
+        update|更新内核)    snell_update "${1:-}" ;;
+        network|网络)       snell_network "${1:-}" ;;
+        ipv4)               snell_system_ipv4 ;;
+        ipv4-on)            _snell_env_check && _snell_gai_apply && snell_show_system_ipv4 ;;
+        ipv4-off)           _snell_env_check && _snell_gai_restore && snell_show_system_ipv4 ;;
+        migrate|迁移)       snell_migrate_legacy ;;
+        uninstall|卸载)     snell_uninstall ;;
+        mb|main|主菜单)     main_menu ;;
+        self-update)        self_update "$@" ;;
+        help|-h|--help)     snell_cli_usage ;;
+        *)
+            log_err "未知 snell 子命令: ${ssub}"
+            snell_cli_usage
+            return 1
+            ;;
+    esac
+}
+
+# ============================================================================
 # 快捷命令安装 / 自更新 / 卸载
 # ============================================================================
 
 shortcut_status() {
-    local tags=()
+    local tags=() inst_real=""
+    inst_real="$(readlink -f "$INSTALL_BIN" 2>/dev/null || echo "$INSTALL_BIN")"
     if [[ -x "$INSTALL_BIN" ]]; then
         tags+=("$SHORT_CMD")
     elif has_cmd "$SHORT_CMD"; then
         tags+=("$SHORT_CMD")
     fi
-    if [[ -L "$FW_SHORTCUT_BIN" ]] && [[ "$(readlink -f "$FW_SHORTCUT_BIN" 2>/dev/null || true)" == "$(readlink -f "$INSTALL_BIN" 2>/dev/null || echo "$INSTALL_BIN")" ]]; then
+    if [[ -L "$FW_SHORTCUT_BIN" ]] && [[ "$(readlink -f "$FW_SHORTCUT_BIN" 2>/dev/null || true)" == "$inst_real" ]]; then
         tags+=("fw")
+    fi
+    if [[ -L "$SNELL_SHORTCUT_BIN" ]] && [[ "$(readlink -f "$SNELL_SHORTCUT_BIN" 2>/dev/null || true)" == "$inst_real" ]]; then
+        tags+=("snell")
     fi
     if (( ${#tags[@]} > 0 )); then
         printf '%b已安装%b (%s)' "$C_GREEN" "$C_RESET" "$(IFS='/'; echo "${tags[*]}")"
@@ -5742,7 +7057,7 @@ _notify_path_hint() {
     local bin_dir="${INSTALL_BIN%/*}"
     case ":${PATH}:" in
         *":${bin_dir}:"*)
-            log_info "现在可以在任意目录输入 ${C_YELLOW}${SHORT_CMD}${C_RESET} 启动主菜单，或 ${C_YELLOW}fw${C_RESET} 直接进入隐身防火墙面板。"
+            log_info "现在可以在任意目录输入 ${C_YELLOW}${SHORT_CMD}${C_RESET} 启动主菜单，${C_YELLOW}fw${C_RESET} 进入隐身防火墙，或 ${C_YELLOW}snell${C_RESET} 管理 Snell v6。"
             ;;
         *)
             log_warn "目录 ${bin_dir} 当前不在 PATH 中。"
@@ -5809,6 +7124,7 @@ _install_from_url() {
     }
     log_ok "已安装/更新快捷命令: ${INSTALL_BIN}"
     _sync_fw_shortcuts
+    _sync_snell_shortcuts
     _notify_path_hint
 }
 
@@ -5836,6 +7152,7 @@ install_shortcut() {
     if [[ "$src" -ef "$INSTALL_BIN" ]]; then
         log_ok "当前已从快捷命令路径运行: ${INSTALL_BIN}"
         _sync_fw_shortcuts
+        _sync_snell_shortcuts
         if [[ -n "$SCRIPT_URL" ]]; then
             log_info "如需在线更新，请执行: ${SHORT_CMD} self-update"
         fi
@@ -5854,6 +7171,7 @@ install_shortcut() {
 
     log_ok "快捷命令已安装: ${INSTALL_BIN}（单文件，无需 lib 目录）"
     _sync_fw_shortcuts
+    _sync_snell_shortcuts
     _notify_path_hint
 }
 
@@ -5881,7 +7199,7 @@ self_update() {
     fi
 
     if (( dry_run )); then
-        printf '  %b[DRY-RUN]%b 查询最新 commit SHA 绕过 CDN 缓存 -> 下载校验 -> 原子替换 %s 并同步 fw/vps-init 软链\n' "$C_YELLOW" "$C_RESET" "$INSTALL_BIN"
+        printf '  %b[DRY-RUN]%b 查询最新 commit SHA 绕过 CDN 缓存 -> 下载校验 -> 原子替换 %s 并同步 fw/vps-init/snell 软链\n' "$C_YELLOW" "$C_RESET" "$INSTALL_BIN"
         log_ok "演练完成（未执行更新）。"
         return 0
     fi
@@ -5924,6 +7242,7 @@ self_update() {
     if [[ -n "$remote_ver" && "$remote_ver" == "$TOOL_VERSION" ]] && (( same_hash && ! force )); then
         rm -f "$tmp"
         _sync_fw_shortcuts
+        _sync_snell_shortcuts
         log_ok "当前已是最新版本 v${TOOL_VERSION}，无需更新。"
         return 0
     elif [[ -n "$remote_ver" && "$remote_ver" == "$TOOL_VERSION" ]] && (( ! force )); then
@@ -5965,6 +7284,7 @@ self_update() {
 
     log_ok "脚本已更新: v${TOOL_VERSION} -> v${remote_ver:-最新} (${INSTALL_BIN})"
     _sync_fw_shortcuts
+    _sync_snell_shortcuts
     _notify_path_hint
     return 0
 }
@@ -5973,7 +7293,7 @@ uninstall_shortcut() {
     local removed=0 inst_real=""
     inst_real="$(readlink -f "$INSTALL_BIN" 2>/dev/null || echo "$INSTALL_BIN")"
     local link
-    for link in "$FW_SHORTCUT_BIN" "$FW_LEGACY_BIN"; do
+    for link in "$FW_SHORTCUT_BIN" "$FW_LEGACY_BIN" "$SNELL_SHORTCUT_BIN" "$SNELL_ALT_BIN"; do
         if [[ -L "$link" ]]; then
             local target=""
             target="$(readlink -f "$link" 2>/dev/null || true)"
@@ -6074,7 +7394,11 @@ ${TOOL_NAME} v${TOOL_VERSION} - 个人 DIY 服务器管理工具箱（单文件�
   ${SHORT_CMD} fw [子命令|旧版参数]   4. 防火墙与隐身加固（也可直接运行 fw / vps-init）
      子命令: menu | status | init | verify | rules | clean-dirty | migrate | reset
      旧参数: --allow-ip / --allow-asn / --asn-ports / --only-firewall / --dry-run 等
-  ${SHORT_CMD} install [URL]          安装/更新快捷命令 (${INSTALL_BIN}，并同步 fw/vps-init)
+  ${SHORT_CMD} snell [子命令]         5. Snell v6 代理节点（也可直接运行 snell）
+     子命令: menu | status | install | info | port | restart | log [n]
+             update [ver] | network [mode] | ipv4 | ipv4-on | ipv4-off
+             migrate | uninstall
+  ${SHORT_CMD} install [URL]          安装/更新快捷命令 (${INSTALL_BIN}，并同步 fw/vps-init/snell)
   ${SHORT_CMD} self-update [URL]      88. 从 GitHub 检查并更新脚本自身（支持 --force/--dry-run）
   ${SHORT_CMD} uninstall              卸载快捷命令
   ${SHORT_CMD} reboot [--dry-run]     99. 强制重启服务器
@@ -6097,6 +7421,7 @@ ${TOOL_NAME} v${TOOL_VERSION} - 个人 DIY 服务器管理工具箱（单文件�
   ${SHORT_CMD} 容器                   同 docker
   ${SHORT_CMD} 反代                   同 proxy
   ${SHORT_CMD} 防火墙 / 隐身          同 fw
+  ${SHORT_CMD} 节点                   同 snell
   ${SHORT_CMD} 强制重启 / 重启        同 reboot
   ${SHORT_CMD} 安装                   同 install
   ${SHORT_CMD} 卸载                   同 uninstall
@@ -6129,8 +7454,9 @@ main_menu() {
         printf '  %b2.%b  网络管理\n' "$C_CYAN" "$C_RESET"
         printf '  %b3.%b  网站管理\n' "$C_CYAN" "$C_RESET"
         printf '  %b4.%b  防火墙与隐身加固 %b(nftables / 白名单 / ASN / 一键初始化)%b\n' "$C_CYAN" "$C_RESET" "$C_GRAY" "$C_RESET"
+        printf '  %b5.%b  Snell v6 代理节点 %b(安装 / 节点配置 / 网络模式 / IPv4优先)%b\n' "$C_CYAN" "$C_RESET" "$C_GRAY" "$C_RESET"
         print_line "-" 52
-        printf '  %b9.%b  安装/更新快捷命令 (%s / fw)\n' "$C_CYAN" "$C_RESET" "$SHORT_CMD"
+        printf '  %b9.%b  安装/更新快捷命令 (%s / fw / snell)\n' "$C_CYAN" "$C_RESET" "$SHORT_CMD"
         printf '  %b88.%b 更新脚本\n' "$C_CYAN" "$C_RESET"
         printf '  %b99.%b %b强制重启服务器%b\n' "$C_RED" "$C_RESET" "$C_YELLOW" "$C_RESET"
         printf '  %b0.%b  退出脚本\n' "$C_CYAN" "$C_RESET"
@@ -6157,6 +7483,9 @@ main_menu() {
             4)
                 fw_menu
                 ;;
+            5)
+                snell_menu
+                ;;
             9)
                 install_shortcut
                 press_enter
@@ -6179,7 +7508,7 @@ main_menu() {
                 continue
                 ;;
             *)
-                log_warn "无效选项: ${choice}（请输入 1 / 2 / 3 / 4 / 9 / 88 / 99 / 0 后回车）"
+                log_warn "无效选项: ${choice}（请输入 1 / 2 / 3 / 4 / 5 / 9 / 88 / 99 / 0 后回车）"
                 sleep 1
                 ;;
         esac
@@ -6231,7 +7560,7 @@ _dispatch_fw_cmd() {
 }
 
 main() {
-    # 兼容通过 fw / vps-init 软链直接启动：无参直达隐身防火墙面板，带 --参数 兼容原 vps-init.sh CLI
+    # 兼容通过 fw / vps-init / snell 软链直接启动
     local invoked_as="${0##*/}"
     if [[ "$invoked_as" == "fw" || "$invoked_as" == "vps-init" ]]; then
         if (( $# == 0 )); then
@@ -6239,6 +7568,22 @@ main() {
             return $?
         fi
         _dispatch_fw_cmd "$@"
+        return $?
+    fi
+    if [[ "$invoked_as" == "snell" ]]; then
+        if (( $# == 0 )); then
+            if [[ "${SB_NONINTERACTIVE:-0}" == "1" ]]; then
+                if [[ -s "$SNELL_CONF" ]]; then
+                    snell_show_info
+                else
+                    snell_install
+                fi
+                return $?
+            fi
+            snell_menu standalone
+            return $?
+        fi
+        _dispatch_snell_cmd "$@"
         return $?
     fi
 
@@ -6311,6 +7656,9 @@ main() {
             ;;
         fw|stealth|firewall|防火墙|隐身)
             _dispatch_fw_cmd "$@"
+            ;;
+        snell|snell-v6|节点)
+            _dispatch_snell_cmd "$@"
             ;;
         web|网站管理)
             web_menu

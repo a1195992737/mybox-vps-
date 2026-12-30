@@ -1,7 +1,6 @@
-[README.md](https://github.com/user-attachments/files/37010133/README.md)
 # mybox — 个人 DIY 服务器管理工具箱（单文件版）
 
-参照 `kejilion.sh` 的双模式入口与快捷命令设计，并完整整合 [`vps-stealth-init` (`Firewall`)](https://github.com/a1195992737/Firewall) 隐身防火墙与新机初始化能力。全部功能整合在单个 `mybox.sh` 中，无统计上报，可直接通过 GitHub 一键运行。
+参照 `kejilion.sh` 的双模式入口与快捷命令设计，并完整整合 [`vps-stealth-init` (`Firewall`)](https://github.com/a1195992737/Firewall) 隐身防火墙与 [`snell-v6` (`snell.sh`)](https://github.com/a1195992737/snell-v6) Snell v6 代理节点管理能力。全部功能整合在单个 `mybox.sh` 中，无统计上报，可直接通过 GitHub 一键运行。
 
 ## 一键安装与使用
 
@@ -11,7 +10,7 @@ bash <(curl -sL https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/my
 ```
 
 ```bash
-# 安装为快捷命令 mb（同时自动配置 fw，并无缝迁移已安装的旧版 vps-init.sh）
+# 安装为快捷命令 mb（同时自动配置 fw / snell，并无缝迁移已安装的旧版 vps-init.sh 与 snell.sh）
 curl -fsSL https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.sh -o /usr/local/bin/mb && chmod +x /usr/local/bin/mb && mb install
 ```
 
@@ -32,11 +31,22 @@ mb self-update
 - **保留原有命令习惯**：自动备份旧脚本至 `/etc/vps-stealth-init.legacy.bak`，并将 `/usr/local/bin/fw` 与 `/usr/local/bin/vps-init` 软链到 `/usr/local/bin/mb`。
   - 直接输入 `fw` 或 `vps-init`：直达「防火墙与隐身加固管理面板」（按 `m` 可随时切换到 `mybox` 完整主菜单）。
   - 继续使用无交互参数（如 `vps-init --allow-ip ... --only-firewall` 或 `mb fw --allow-ip ...`）：完整兼容。
-- **统一维护更新**：以后只需执行 `mb self-update`（或主菜单 `88`），`mb`、`fw`、`vps-init` 同步更新。
+- **统一维护更新**：以后只需执行 `mb self-update`（或主菜单 `88`），`mb`、`fw`、`vps-init`、`snell` 同步更新。
 
 ---
 
-## 功能概览（`v0.8.0`）
+## 从旧版 `snell.sh` (`snell-v6`) 无缝迁移
+
+若 VPS 此前已通过 [`snell-v6`](https://github.com/a1195992737/snell-v6) 安装过 Snell v6（`/usr/local/bin/snell` 或 `/usr/bin/snell` + `/etc/snell`），直接执行 `mb self-update`、`mb install` 或 `mb snell migrate` 即可自动完成无缝迁移：
+
+- **零中断、100% 沿用原有节点与状态**：直接读取并兼容 `/etc/snell/snell-server`、`/etc/snell/snell-server.conf`、`/etc/snell/.node`、`/etc/snell/snell.log`、`snell.service` / `/etc/init.d/snell`，以及旧版写入的系统级 IPv4 优先标记（`/etc/snell/.gai.managed`、`/etc/snell/gai.conf.bak`、`/etc/snell/.v6sysctl.managed`、`/etc/sysctl.d/99-snell-ipv4.conf`）。迁移过程**不重启、不中断运行中的 Snell 服务**。
+- **保留全部原有命令与环境变量**：自动备份旧脚本至 `/etc/snell-v6.legacy.bak`，并将 `/usr/local/bin/snell`（以及曾安装过的 `/usr/bin/snell`）切换为指向 `/usr/local/bin/mb` 的软链。
+  - 直接输入 `snell`：直达「Snell v6 代理节点管理面板」（按 `m` 可随时切换到 `mybox` 完整主菜单）。
+  - 继续使用原有子命令与环境变量（如 `snell info`、`snell port`、`snell restart`、`snell log`、`snell update`、`snell network`、`snell ipv4-on/off`、`SB_PORT=... SB_NONINTERACTIVE=1 snell`）：100% 兼容。
+
+---
+
+## 功能概览（`v0.9.0`）
 
 ### 1. 系统管理
 - 系统信息查询（OS / 内核 / 虚拟化 / CPU / 内存 / Swap+ZRAM / 磁盘 / 网卡 / IP / 流量 / 常用服务）
@@ -70,20 +80,27 @@ mb self-update
 - **ASN 白名单管理**：自动从 RIPEstat 拉取最新 BGP 前缀并聚合 IPv4/IPv6，支持端口限定与 `+`/`-` 增删、一键清空
 - **脏表清理与验收**：一键清理第三方脚本生成的 `iptables-nft` 脏表并重载、查看完整 `nftables` 规则与实时计数、系统全量状态验收、防火墙开关/还原配置与旧版迁移
 
+### 5. Snell v6 代理节点（原 `snell-v6` / `snell.sh`）
+- **跨发行版支持**：兼容 Alpine Linux（OpenRC，自动补装 `gcompat` + `libstdc++`）与 Debian / Ubuntu / RHEL（systemd）
+- **一键部署与全客户端配置输出**：自动下载校验 `snell-server` 并做运行前烟雾测试，输出 **Surge / Clash (Mihomo) / Throne / V2rayN / sing-box** 五种客户端配置，完整支持非交互环境变量（`SB_PORT` / `SB_PSK` / `SB_NAME` / `SB_HOST` / `SB_MODE` / `SB_NETMODE` / `SB_VER` / `SB_NONINTERACTIVE=1`）
+- **日常运维与安全更新**：修改端口 / PSK / 节点名 / 协议模式（`default` / `unshaped` / `unsafe-raw`）、重启、查看日志、内核原子更新（失败自动回滚）、离线卸载
+- **网络模式与系统级 IPv4 优先**：支持 `dual`（双栈自动）/ `prefer-ipv4`（IPv4 优先）/ `ipv4-only`（仅 IPv4）；系统级 IPv4 优先自动区分 glibc（`/etc/gai.conf` 备份与还原）与 musl/Alpine（Snell 切仅 IPv4 + `sysctl` 关闭 IPv6，兼容 LXC 只读 `/proc/sys` 降级提示）
+
 ### 其他
-- **9. 安装 / 更新快捷命令 (`mb` / `fw`)**
-- **88. 更新脚本**（自动通过 GitHub API 获取最新 commit SHA 绕过 CDN 缓存、校验语法与 SHA256、原子替换并同步 `fw`/`vps-init`）
+- **9. 安装 / 更新快捷命令 (`mb` / `fw` / `snell`)**
+- **88. 更新脚本**（自动通过 GitHub API 获取最新 commit SHA 绕过 CDN 缓存、校验语法与 SHA256、原子替换并同步 `fw`/`vps-init`/`snell`）
 - **99. 强制重启服务器**（交互确认 + `sync` + 强制重启）
 
 ---
 
 ## 命令行用法
 
-### 快捷命令 (`mb` / `fw` / `vps-init`)
+### 快捷命令 (`mb` / `fw` / `vps-init` / `snell`)
 
 ```bash
 mb                             # 打开交互式主菜单
 fw                             # 直达防火墙与隐身加固面板（同 vps-init / mb fw）
+snell                          # 直达 Snell v6 管理面板（同 mb snell）
 mb sys                         # 1. 系统管理
 mb info [--no-ip]              # 系统信息查询（--no-ip 跳过公网 IP）
 mb update [--dry-run]          # 系统更新（--dry-run 仅预览）
@@ -95,11 +112,32 @@ mb hostname [name]             # 修改主机名
 mb tz [timezone]               # 修改系统时区
 mb zram [SIZE|off|status]      # 开启 / 调整 / 关闭 ZRAM 交换空间
 mb reboot [--dry-run]          # 99. 强制重启服务器
-mb install [URL]               # 安装/更新快捷命令并无缝迁移旧版 vps-init
+mb install [URL]               # 安装/更新快捷命令并无缝迁移旧版 vps-init / snell.sh
 mb self-update [--force]       # 88. 从 GitHub 更新脚本自身
-mb uninstall                   # 卸载快捷命令 (mb / fw / vps-init)
+mb uninstall                   # 卸载快捷命令 (mb / fw / vps-init / snell)
 mb version                     # 显示版本号
 mb help                        # 查看帮助
+```
+
+### Snell v6 代理节点
+
+```bash
+mb snell                                        # 进入 Snell v6 管理面板（同 snell）
+snell status                                    # 查看 Snell v6 状态面板
+snell install                                   # 安装 Snell v6（支持 SB_* 非交互环境变量）
+snell info                                      # 查看节点概览与全客户端配置
+snell port                                      # 修改端口 / PSK / 名称 / 协议模式
+snell restart                                   # 重启 Snell 服务
+snell log [n]                                   # 查看最近 n 行日志（默认 40）
+snell update [ver]                              # 更新 Snell 内核（失败自动回滚）
+snell network [dual|prefer-ipv4|ipv4-only]      # 切换网络模式
+snell ipv4                                      # 系统级 IPv4 优先设置菜单
+snell ipv4-on / snell ipv4-off                  # 启用 / 恢复系统级 IPv4 优先
+snell migrate                                   # 无缝迁移旧版 snell.sh 到 mybox
+snell uninstall                                 # 离线卸载 Snell v6 及配置
+
+# 非交互一键安装示例（与原 snell.sh 环境变量 100% 兼容）
+SB_PORT=24433 SB_PSK=YourStrongPsk123456 SB_NAME=HK SB_NETMODE=prefer-ipv4 SB_NONINTERACTIVE=1 snell install
 ```
 
 ### 防火墙与隐身加固
@@ -161,7 +199,7 @@ mb proxy uninstall [--dry-run]                                  # 卸载 Caddy
 
 ```text
 系统管理 | 系统信息 | 更新 | 清理 | 改密码 | root密码 | 改端口 | 主机名 | 时区 | 交换
-网络管理 (bbr) | 网站管理 | 容器 | 反代 | 防火墙 (隐身) | 安装 | 卸载 | 强制重启 (重启) | 版本 | 帮助
+网络管理 (bbr) | 网站管理 | 容器 | 反代 | 防火墙 (隐身) | 节点 (snell) | 安装 | 卸载 | 强制重启 (重启) | 版本 | 帮助
 ```
 
 ---
@@ -170,6 +208,6 @@ mb proxy uninstall [--dry-run]                                  # 卸载 Caddy
 
 ```text
 mybox-vps-/
-├── mybox.sh    # 单文件完整脚本（系统 / 网络 / Docker / Caddy 反代 / 隐身防火墙 / ZRAM / 快捷命令）
+├── mybox.sh    # 单文件完整脚本（系统 / 网络 / Docker / Caddy 反代 / 隐身防火墙 / Snell v6 / ZRAM / 快捷命令）
 └── README.md   # 项目说明文档
 ```
