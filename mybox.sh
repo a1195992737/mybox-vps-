@@ -20,7 +20,7 @@ set -u
 
 TOOL_NAME="mybox"
 SHORT_CMD="mb"
-TOOL_VERSION="0.7.1"
+TOOL_VERSION="0.7.2"
 
 # 默认更新源（可通过 MYBOX_URL 环境变量覆盖）
 SCRIPT_URL="${MYBOX_URL:-https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.sh}"
@@ -396,16 +396,7 @@ _sysinfo_services() {
     ssh_port=${ssh_port% }
     print_kv "SSH 端口:" "${ssh_port:-默认 22 / 未读取到}"
 
-    if has_cmd ufw; then
-        fw_status="ufw ($(ufw status 2>/dev/null | head -n1 | sed 's/Status: //'))"
-    elif has_cmd firewall-cmd; then
-        fw_status="firewalld ($(firewall-cmd --state 2>/dev/null || echo unknown))"
-    elif has_cmd nft; then
-        fw_status="nftables (已安装)"
-    elif has_cmd iptables; then
-        fw_status="iptables (已安装)"
-    fi
-    print_kv "防火墙:" "$fw_status"
+    print_kv "防火墙:" "$(_net_fw_status_line)"
 
     if has_cmd docker; then
         docker_ver=$(docker --version 2>/dev/null | sed 's/, build.*//')
@@ -1453,47 +1444,65 @@ _net_show_status() {
     print_line "-" 52
 }
 
+_fw_ufw_active() {
+    has_cmd ufw && ufw status 2>/dev/null | head -n1 | grep -q '^Status: active'
+}
+
+_fw_firewalld_active() {
+    has_cmd firewall-cmd && firewall-cmd --state >/dev/null 2>&1
+}
+
+_fw_nft_active() {
+    has_cmd nft || return 1
+    if has_cmd systemctl && systemctl is-active --quiet nftables 2>/dev/null; then
+        return 0
+    elif has_cmd rc-service && rc-service nftables status >/dev/null 2>&1; then
+        return 0
+    fi
+    # 兼容直接通过 nft -f 加载的规则集（忽略空表/无规则）
+    local tables=""
+    tables=$(nft list tables 2>/dev/null || true)
+    [[ -n "$tables" ]]
+}
+
+_fw_iptables_has_rules() {
+    has_cmd iptables || return 1
+    local pol="" cnt=0
+    pol=$(iptables -S INPUT 2>/dev/null | awk '$1=="-P" && $2=="INPUT"{print $3; exit}')
+    cnt=$(iptables -S INPUT 2>/dev/null | grep -cE '^-A ' || true)
+    [[ ( -n "$pol" && "$pol" != "ACCEPT" ) ]] || (( cnt > 0 ))
+}
+
 _net_fw_status_line() {
-    if has_cmd ufw; then
-        local st=""
-        st=$(ufw status 2>/dev/null | head -n1 | sed 's/Status: //')
-        if [[ "$st" == "active" ]]; then
-            printf '%bufw (已开启)%b' "$C_GREEN" "$C_RESET"
-        else
-            printf '%bufw (已关闭)%b' "$C_YELLOW" "$C_RESET"
-        fi
-    elif has_cmd firewall-cmd; then
-        if firewall-cmd --state >/dev/null 2>&1; then
-            printf '%bfirewalld (已开启)%b' "$C_GREEN" "$C_RESET"
-        else
-            printf '%bfirewalld (已关闭)%b' "$C_YELLOW" "$C_RESET"
-        fi
-    elif has_cmd nft; then
-        if has_cmd systemctl; then
-            if systemctl is-active --quiet nftables 2>/dev/null; then
-                printf '%bnftables (已开启)%b' "$C_GREEN" "$C_RESET"
-            else
-                printf '%bnftables (已关闭)%b' "$C_YELLOW" "$C_RESET"
-            fi
-        elif has_cmd rc-service; then
-            if rc-service nftables status >/dev/null 2>&1; then
-                printf '%bnftables (已开启)%b' "$C_GREEN" "$C_RESET"
-            else
-                printf '%bnftables (已关闭)%b' "$C_YELLOW" "$C_RESET"
-            fi
-        else
-            local nft_lines=0
-            nft_lines=$(nft list ruleset 2>/dev/null | grep -c . || true)
-            if (( nft_lines > 0 )); then
-                printf '%bnftables (已加载规则)%b' "$C_GREEN" "$C_RESET"
-            else
-                printf '%bnftables (无规则/未开启)%b' "$C_YELLOW" "$C_RESET"
-            fi
-        fi
-    elif has_cmd iptables; then
+    # 第一轮：优先报告“实际运行中”的防火墙，避免未启用的 ufw 遮蔽运行中的 nftables/firewalld
+    local active=()
+    _fw_ufw_active       && active+=("ufw (已开启)")
+    _fw_firewalld_active && active+=("firewalld (已开启)")
+    _fw_nft_active       && active+=("nftables (已开启)")
+    if (( ${#active[@]} == 0 )) && _fw_iptables_has_rules; then
         local rules_cnt=0
         rules_cnt=$(iptables -S INPUT 2>/dev/null | grep -cE '^-A ' || true)
-        printf 'iptables (INPUT 规则数: %s)' "$rules_cnt"
+        active+=("iptables (已加载 ${rules_cnt} 条 INPUT 规则)")
+    fi
+
+    if (( ${#active[@]} > 0 )); then
+        local joined="${active[0]}" i
+        for (( i=1; i<${#active[@]}; i++ )); do
+            joined="${joined} + ${active[$i]}"
+        done
+        printf '%b%s%b' "$C_GREEN" "$joined" "$C_RESET"
+        return 0
+    fi
+
+    # 第二轮：无活跃防火墙时，提示已安装的未启用工具
+    if has_cmd ufw; then
+        printf '%bufw (已关闭)%b' "$C_YELLOW" "$C_RESET"
+    elif has_cmd firewall-cmd; then
+        printf '%bfirewalld (已关闭)%b' "$C_YELLOW" "$C_RESET"
+    elif has_cmd nft; then
+        printf '%bnftables (已关闭)%b' "$C_YELLOW" "$C_RESET"
+    elif has_cmd iptables; then
+        printf 'iptables (无自定义规则)'
     else
         printf '未检测'
     fi
@@ -2062,6 +2071,13 @@ net_fw_enable() {
     local ssh_ports port
     ssh_ports=$(_ssh_current_ports)
 
+    # 若已有活跃防火墙，避免再叠加开启第二个防火墙（如 ufw 覆盖 nftables）
+    if _fw_ufw_active || _fw_firewalld_active || _fw_nft_active; then
+        log_ok "防火墙已在运行: $(_net_fw_status_line)"
+        log_info "无需重复开启。"
+        return 0
+    fi
+
     if has_cmd ufw; then
         for port in $ssh_ports; do
             if (( _net_dry_run )); then
@@ -2121,13 +2137,16 @@ net_fw_disable() {
     _net_require_root || return 1
 
     print_section "关闭防火墙"
-    if has_cmd ufw; then
+    local closed_any=0
+    if _fw_ufw_active; then
         _net_run ufw disable
-        (( ! _net_dry_run )) && log_ok "ufw 防火墙已关闭！当前状态: $(_net_fw_status_line)"
-    elif has_cmd firewall-cmd; then
+        closed_any=1
+    fi
+    if _fw_firewalld_active; then
         _net_run systemctl disable --now firewalld
-        (( ! _net_dry_run )) && log_ok "firewalld 防火墙已关闭！当前状态: $(_net_fw_status_line)"
-    elif has_cmd nft; then
+        closed_any=1
+    fi
+    if _fw_nft_active; then
         if has_cmd systemctl; then
             _net_run systemctl disable --now nftables
         elif has_cmd rc-service; then
@@ -2136,8 +2155,19 @@ net_fw_disable() {
         else
             _net_run nft flush ruleset
         fi
-        (( ! _net_dry_run )) && log_ok "nftables 防火墙已关闭！当前状态: $(_net_fw_status_line)"
-    elif has_cmd iptables; then
+        closed_any=1
+    fi
+
+    if (( closed_any )); then
+        if (( _net_dry_run )); then
+            log_ok "演练完成（未修改防火墙）。"
+        else
+            log_ok "防火墙已关闭！当前状态: $(_net_fw_status_line)"
+        fi
+        return 0
+    fi
+
+    if has_cmd iptables && _fw_iptables_has_rules; then
         if (( _net_dry_run )); then
             printf '  %b[DRY-RUN]%b iptables -P INPUT ACCEPT; iptables -P FORWARD ACCEPT; iptables -P OUTPUT ACCEPT; iptables -F\n' "$C_YELLOW" "$C_RESET"
             log_ok "演练完成（未修改防火墙）。"
@@ -2145,7 +2175,7 @@ net_fw_disable() {
         fi
         if [[ -t 0 ]]; then
             local ans=""
-            log_warn "仅检测到 iptables，将清空 filter 表规则并设默认 ACCEPT（不清空 nat/Docker 规则）。"
+            log_warn "仅检测到 iptables 规则，将清空 filter 表规则并设默认 ACCEPT（不清空 nat/Docker 规则）。"
             read -r -p "确定继续？(y/N): " ans || return 0
             [[ "$ans" =~ ^[yY]$ ]] || { log_info "已取消操作。"; return 0; }
         fi
@@ -2161,12 +2191,8 @@ net_fw_disable() {
         fi
         log_ok "iptables 规则已放行清空！当前状态: $(_net_fw_status_line)"
     else
-        log_info "未检测到已安装的防火墙管理工具（系统可能未启用本地防火墙）。"
+        log_info "当前没有正在运行的防火墙（状态: $(_net_fw_status_line)）。"
         return 0
-    fi
-
-    if (( _net_dry_run )); then
-        log_ok "演练完成（未修改防火墙）。"
     fi
 }
 
