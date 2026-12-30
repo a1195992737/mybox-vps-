@@ -22,14 +22,14 @@ mybox/
 
 ## 上传到 GitHub 做成一键脚本
 
-1. 将 `mybox.sh` 推送到你的 GitHub 仓库（如 `https://github.com/<你的用户名>/<仓库名>`）
-2. （推荐）编辑 `mybox.sh` 顶部的 `SCRIPT_URL`，填入对应的 Raw 地址：
+1. 将 `mybox.sh` 推送到你的 GitHub 仓库：`https://github.com/a1195992737/mybox-vps-`
+2. （已配置）`mybox.sh` 顶部的 `SCRIPT_URL` 已填入 Raw 地址：
    ```bash
-   SCRIPT_URL="https://raw.githubusercontent.com/<你的用户名>/<仓库名>/main/mybox.sh"
+   SCRIPT_URL="${MYBOX_URL:-https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.sh}"
    ```
 3. 在任意 Linux 服务器上运行：
    ```bash
-   bash <(curl -sL https://raw.githubusercontent.com/<你的用户名>/<仓库名>/main/mybox.sh)
+   bash <(curl -sL https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.sh)
    ```
 4. 选菜单 `9` 或执行 `mb install` 即可把快捷命令安装到 `/usr/local/bin/mb`；以后在线更新只需：
    ```bash
