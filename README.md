@@ -20,21 +20,9 @@ mybox/
 - **9. 安装/更新快捷命令 (`mb`)**
 - **99. 强制重启服务器**（交互确认 + `sync` + 强制重启）
 
-## 上传到 GitHub 做成一键脚本
+## 一键安装
 
-1. 将 `mybox.sh` 推送到你的 GitHub 仓库：`https://github.com/a1195992737/mybox-vps-`
-2. （已配置）`mybox.sh` 顶部的 `SCRIPT_URL` 已填入 Raw 地址：
-   ```bash
-   SCRIPT_URL="${MYBOX_URL:-https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.sh}"
-   ```
-3. 在任意 Linux 服务器上运行：
-   ```bash
-   bash <(curl -sL https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.sh)
-   ```
-4. 选菜单 `9` 或执行 `mb install` 即可把快捷命令安装到 `/usr/local/bin/mb`；以后在线更新只需：
-   ```bash
-   mb self-update
-   ```
+一键安装：`bash <(curl -sL https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.sh)`
 
 ## 本地 / 命令行用法
 
