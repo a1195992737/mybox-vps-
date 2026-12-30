@@ -20,7 +20,7 @@ set -u
 
 TOOL_NAME="mybox"
 SHORT_CMD="mb"
-TOOL_VERSION="0.7.0"
+TOOL_VERSION="0.7.1"
 
 # 默认更新源（可通过 MYBOX_URL 环境变量覆盖）
 SCRIPT_URL="${MYBOX_URL:-https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.sh}"
@@ -4087,11 +4087,20 @@ self_update() {
         return 0
     fi
 
-    local bin_dir="${INSTALL_BIN%/*}" tmp="" remote_ver="" src="${BASH_SOURCE[0]:-}" ans=""
+    local bin_dir="${INSTALL_BIN%/*}" tmp="" remote_ver="" fetch_url="$url" src="${BASH_SOURCE[0]:-}" ans=""
+    # 为 raw.githubusercontent.com 附加时间戳参数，绕过 Fastly CDN 旧缓存
+    if [[ "$url" == *raw.githubusercontent.com* ]]; then
+        if [[ "$url" == *\?* ]]; then
+            fetch_url="${url}&t=$(date +%s)"
+        else
+            fetch_url="${url}?t=$(date +%s)"
+        fi
+    fi
+
     tmp=$(mktemp /tmp/mybox-update.XXXXXX) || { log_err "创建临时文件失败。"; return 1; }
 
     log_info "正在从远端拉取最新版本..."
-    if ! download_file "$url" "$tmp"; then
+    if ! download_file "$fetch_url" "$tmp"; then
         rm -f "$tmp"
         log_err "下载失败，请检查网络连接或 GitHub 地址是否可访问。"
         return 1
@@ -4124,6 +4133,24 @@ self_update() {
             rm -f "$tmp"
             log_ok "当前已是最新版本 v${TOOL_VERSION}。"
             return 0
+        fi
+    elif [[ -n "$remote_ver" && "$remote_ver" != "$TOOL_VERSION" ]] && (( ! force )); then
+        local highest=""
+        highest=$(printf '%s\n%s\n' "$TOOL_VERSION" "$remote_ver" | sort -V | tail -n 1)
+        if [[ "$highest" == "$TOOL_VERSION" ]]; then
+            log_warn "远端版本 v${remote_ver} 低于当前版本 v${TOOL_VERSION}（可能 GitHub CDN 尚未刷新或尚未推送新版）。"
+            if [[ -t 0 ]]; then
+                read -r -p "是否仍要强制降级覆盖？(y/N): " ans || { rm -f "$tmp"; return 0; }
+                if [[ ! "$ans" =~ ^[yY]$ ]]; then
+                    rm -f "$tmp"
+                    log_info "已阻止降级，保持当前版本 v${TOOL_VERSION}。"
+                    return 0
+                fi
+            else
+                rm -f "$tmp"
+                log_info "已阻止自动降级（如需强制覆盖请加 --force）。"
+                return 0
+            fi
         fi
     fi
 
