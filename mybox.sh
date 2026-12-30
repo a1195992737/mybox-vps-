@@ -7,11 +7,13 @@
 #
 # 常用参数：
 #   mb                      打开交互式菜单
-#   mb info [--no-ip]       1. 系统信息查询
-#   mb update [--dry-run]   2. 系统更新
-#   mb clean [--dry-run]    3. 系统清理
-#   mb net                  4. 网络管理（内核/BBR+FQ/删除内核/IPv6/DNS）
-#   mb install [URL]        安装/更新快捷命令
+#   mb info [--no-ip]       系统信息查询
+#   mb update [--dry-run]   系统更新
+#   mb clean [--dry-run]    系统清理
+#   mb zram [SIZE|off]      开启 / 调整 / 关闭 ZRAM 交换空间
+#   mb net                  网络管理（内核/BBR+FQ/删除内核/IPv6/DNS/防火墙）
+#   mb fw                   隐身防火墙与一键初始化面板（兼容原 fw / vps-init）
+#   mb install [URL]        安装/更新快捷命令 (mb / fw，自动无缝迁移旧版 vps-init)
 #   mb self-update [URL]    从 GitHub 更新脚本自身
 #   mb uninstall            卸载快捷命令
 #   mb help                 查看帮助
@@ -20,10 +22,13 @@ set -u
 
 TOOL_NAME="mybox"
 SHORT_CMD="mb"
-TOOL_VERSION="0.7.2"
+TOOL_VERSION="0.8.0"
 
 # 默认更新源（可通过 MYBOX_URL 环境变量覆盖）
-SCRIPT_URL="${MYBOX_URL:-https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.sh}"
+SCRIPT_REPO="a1195992737/mybox-vps-"
+SCRIPT_BRANCH="main"
+DEFAULT_SCRIPT_URL="https://raw.githubusercontent.com/${SCRIPT_REPO}/${SCRIPT_BRANCH}/mybox.sh"
+SCRIPT_URL="${MYBOX_URL:-${DEFAULT_SCRIPT_URL}}"
 
 # 默认安装路径：root -> /usr/local/bin/mb，普通用户 -> ~/.local/bin/mb
 if [[ -n "${MYBOX_PREFIX:-}" ]]; then
@@ -33,6 +38,13 @@ elif [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
 else
     INSTALL_BIN="${HOME:-/tmp}/.local/bin/${SHORT_CMD}"
 fi
+
+# 隐身防火墙状态与快捷命令路径（与原 vps-stealth-init / vps-init.sh 100% 兼容）
+FW_STATE_FILE="/etc/vps-stealth-init.conf"
+FW_NOTES_FILE="/etc/vps-stealth-notes.tsv"
+FW_PORTS_FILE="/etc/vps-stealth-ports.tsv"
+FW_SHORTCUT_BIN="${INSTALL_BIN%/*}/fw"
+FW_LEGACY_BIN="${INSTALL_BIN%/*}/vps-init"
 
 # ============================================================================
 # 公共工具层（配色、日志、系统检测、格式换算、HTTP 请求）
@@ -308,7 +320,11 @@ _sysinfo_mem() {
 
     if [[ "$swap_total" -gt 0 ]]; then
         swap_used=$((swap_total - swap_free))
-        print_kv "Swap 交换:" "$(human_bytes $((swap_used * 1024))) / $(human_bytes $((swap_total * 1024))) ($(calc_percent "$swap_used" "$swap_total"))"
+        local zram_hint=""
+        if has_cmd zramctl; then
+            zram_hint=$(zramctl --noheadings --output NAME,ALGORITHM,DISKSIZE 2>/dev/null | awk 'NR==1{print " [ZRAM: "$1", "$2", "$3"]"}')
+        fi
+        print_kv "Swap 交换:" "$(human_bytes $((swap_used * 1024))) / $(human_bytes $((swap_total * 1024))) ($(calc_percent "$swap_used" "$swap_total"))${zram_hint}"
     else
         print_kv "Swap 交换:" "未开启"
     fi
@@ -947,12 +963,15 @@ _ssh_allow_firewall_port() {
         ufw allow "${port}/tcp" >/dev/null 2>&1 && log_ok "已在 ufw 放行 TCP ${port}"
     elif has_cmd firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
         firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1 && log_ok "已在 firewalld 放行 TCP ${port}"
+    elif _fw_nft_active && [[ -f "$FW_STATE_FILE" ]] && declare -F _fw_ensure_ssh_port_allowed >/dev/null 2>&1; then
+        _fw_ensure_ssh_port_allowed "$port"
     fi
 }
 
-# 修改 SSH 连接端口（参考 kejilion.sh 的 sshd -t 校验 + 监听检查 + 失败自动回滚）
+# 修改 SSH 连接端口（参考 kejilion.sh 的 sshd -t 校验 + 监听检查 + 失败自动回滚，兼容 ssh.socket）
 sys_change_ssh_port() {
     local new_port="${1:-}" dry_run=0 config="/etc/ssh/sshd_config" mode="service"
+    local socket_override="/etc/systemd/system/ssh.socket.d/override.conf" had_socket_override=0
     shift || true
     while (( $# > 0 )); do
         case "$1" in
@@ -977,7 +996,7 @@ sys_change_ssh_port() {
 
     if [[ -z "$new_port" ]]; then
         if (( dry_run )); then
-            new_port="2222"
+            new_port="55555"
         else
             log_warn "修改前请务必先在云厂商安全组/防火墙放行新端口！"
             read -r -p "请输入新的 SSH 端口 (1-65535，直接回车或 0 取消): " new_port || return 0
@@ -994,7 +1013,7 @@ sys_change_ssh_port() {
 
     if (( dry_run )); then
         printf '  %b[DRY-RUN]%b 备份 %s -> %s.bak\n' "$C_YELLOW" "$C_RESET" "$config" "$config"
-        printf '  %b[DRY-RUN]%b 写入 Port %s 并清理旧 Port 行\n' "$C_YELLOW" "$C_RESET" "$new_port"
+        printf '  %b[DRY-RUN]%b 写入 Port %s 并清理旧 Port 行（若启用 ssh.socket 则同步更新 override.conf）\n' "$C_YELLOW" "$C_RESET" "$new_port"
         printf '  %b[DRY-RUN]%b sshd -t 校验配置、放行防火墙、重启 SSH 服务并检测 %s 监听\n' "$C_YELLOW" "$C_RESET" "$new_port"
         log_ok "演练完成（未修改 SSH 配置）。"
         return 0
@@ -1008,7 +1027,7 @@ sys_change_ssh_port() {
     if has_cmd ss; then
         local listeners=""
         listeners=$(ss -H -ltnp "sport = :${new_port}" 2>/dev/null || true)
-        if [[ -n "$listeners" ]] && ! grep -Fq '"sshd"' <<< "$listeners"; then
+        if [[ -n "$listeners" ]] && ! grep -Fq '"sshd"' <<< "$listeners" && ! grep -Fq '"systemd"' <<< "$listeners"; then
             log_err "TCP 端口 ${new_port} 已被其他进程占用，已取消修改。"
             return 1
         fi
@@ -1017,6 +1036,9 @@ sys_change_ssh_port() {
     if has_cmd systemctl && systemctl is-active --quiet ssh.socket 2>/dev/null; then
         mode="socket"
         [[ -d /run/sshd ]] || mkdir -p -m 0755 /run/sshd || return 1
+        if [[ -f "$socket_override" ]]; then
+            cp -p "$socket_override" "${socket_override}.bak" && had_socket_override=1
+        fi
     fi
 
     if has_cmd sshd && ! sshd -t; then
@@ -1033,12 +1055,22 @@ sys_change_ssh_port() {
         return 1
     fi
 
+    if [[ "$mode" == "socket" ]]; then
+        mkdir -p /etc/systemd/system/ssh.socket.d
+        cat <<EOF > "$socket_override"
+[Socket]
+ListenStream=
+ListenStream=${new_port}
+EOF
+    fi
+
     _ssh_allow_firewall_port "$new_port"
 
     local attempt
     if _ssh_restart_service "$mode"; then
         for attempt in 1 2 3 4 5 6 7 8 9 10; do
             if _ssh_port_listening "$new_port"; then
+                [[ -f "${socket_override}.bak" ]] && rm -f "${socket_override}.bak"
                 log_ok "SSH 端口已修改为: ${new_port}（监听正常）"
                 log_warn "请保留当前 SSH 会话，先新开一个终端确认端口 ${new_port} 能登录再退出！"
                 return 0
@@ -1048,7 +1080,15 @@ sys_change_ssh_port() {
     fi
 
     log_err "新端口 ${new_port} 未进入监听状态，正在自动恢复原配置..."
-    cp -p "${config}.bak" "$config" && _ssh_restart_service "$mode" || \
+    cp -p "${config}.bak" "$config" 2>/dev/null || true
+    if [[ "$mode" == "socket" ]]; then
+        if (( had_socket_override )) && [[ -f "${socket_override}.bak" ]]; then
+            mv -f "${socket_override}.bak" "$socket_override"
+        else
+            rm -f "$socket_override"
+        fi
+    fi
+    _ssh_restart_service "$mode" || \
         log_err "自动恢复失败！请保持当前会话并检查 ${config}.bak 和 SSH 服务状态。"
     return 1
 }
@@ -1235,6 +1275,152 @@ sys_change_timezone() {
     done
 }
 
+# 开启 / 调整 / 关闭 ZRAM 交换空间（兼容原 vps-init.sh zram-swap.service）
+sys_zram_configure() {
+    local zram_size="${1:-}" dry_run=0
+    shift || true
+    while (( $# > 0 )); do
+        case "$1" in
+            --dry-run|-n) dry_run=1 ;;
+            *) log_warn "忽略未知参数: $1" ;;
+        esac
+        shift
+    done
+    if [[ "$zram_size" == "--dry-run" || "$zram_size" == "-n" ]]; then
+        dry_run=1
+        zram_size=""
+    fi
+
+    if (( ! dry_run )) && ! is_root; then
+        log_err "该功能需要 root 权限运行，请使用 sudo 或切换到 root 用户。"
+        return 1
+    fi
+
+    if [[ "$zram_size" == "status" ]]; then
+        print_section "ZRAM 交换空间状态"
+        if has_cmd zramctl && [[ -n "$(zramctl --noheadings 2>/dev/null || true)" ]]; then
+            zramctl
+        else
+            log_info "当前未启用 ZRAM 设备。"
+        fi
+        return 0
+    fi
+
+    if [[ "$zram_size" == "off" || "$zram_size" == "disable" || "$zram_size" == "0" ]]; then
+        print_section "关闭并移除 ZRAM 交换空间"
+        if (( dry_run )); then
+            printf '  %b[DRY-RUN]%b 停止/禁用 zram-swap.service，swapoff 并 reset /dev/zram*\n' "$C_YELLOW" "$C_RESET"
+            log_ok "演练完成（未修改 ZRAM）。"
+            return 0
+        fi
+        if has_cmd systemctl; then
+            systemctl stop zram-swap.service 2>/dev/null || true
+            systemctl disable zram-swap.service 2>/dev/null || true
+            rm -f /etc/systemd/system/zram-swap.service
+            systemctl daemon-reload
+        fi
+        local d
+        for d in /dev/zram*; do
+            if [[ -b "$d" ]]; then
+                swapoff "$d" 2>/dev/null || true
+                has_cmd zramctl && zramctl --reset "$d" 2>/dev/null || true
+            fi
+        done
+        log_ok "ZRAM 交换空间已关闭并移除。"
+        return 0
+    fi
+
+    print_section "开启 / 调整 ZRAM 交换空间"
+    if has_cmd zramctl; then
+        local cur_zram=""
+        cur_zram=$(zramctl --noheadings --output NAME,ALGORITHM,DISKSIZE 2>/dev/null | awk 'NR==1{print $1" ("$2", "$3")"}')
+        print_kv "当前 ZRAM:" "${cur_zram:-未启用}"
+    fi
+    print_line "-" 52
+
+    if [[ -z "$zram_size" ]]; then
+        if (( dry_run )); then
+            zram_size="1G"
+        else
+            read -r -p "输入 ZRAM 大小（如 1G / 2G / 512M，输入 off 关闭，直接回车默认 1G）: " zram_size || return 0
+            zram_size=$(_sys_trim "$zram_size")
+            zram_size="${zram_size:-1G}"
+            if [[ "$zram_size" == "off" || "$zram_size" == "disable" || "$zram_size" == "0" ]]; then
+                sys_zram_configure off
+                return $?
+            fi
+        fi
+    fi
+
+    if [[ ! "$zram_size" =~ ^[0-9]+[KkMmGgTt]?$ ]]; then
+        log_err "无效的 ZRAM 大小格式: ${zram_size}（示例: 512M、1G、2G）"
+        return 1
+    fi
+
+    if (( dry_run )); then
+        printf '  %b[DRY-RUN]%b modprobe zram && zramctl --find --size %s --algorithm zstd/lz4\n' "$C_YELLOW" "$C_RESET" "$zram_size"
+        printf '  %b[DRY-RUN]%b 写入 /etc/systemd/system/zram-swap.service 并 systemctl enable --now\n' "$C_YELLOW" "$C_RESET"
+        log_ok "演练完成（未修改 ZRAM）。"
+        return 0
+    fi
+
+    if _is_container; then
+        log_warn "检测到容器/LXC 环境 ($(_sysinfo_virt))，若宿主机未开放 zram 内核模块可能无法启用。"
+    fi
+
+    if ! has_cmd zramctl; then
+        log_err "未找到 zramctl 命令（通常由 util-linux 提供）。"
+        return 1
+    fi
+    if ! modprobe zram 2>/dev/null; then
+        log_err "加载 zram 内核模块失败（容器或精简内核可能不支持 ZRAM）。"
+        return 1
+    fi
+
+    log_info "正在配置 ZRAM 交换空间 (${zram_size})..."
+    has_cmd systemctl && systemctl stop zram-swap.service 2>/dev/null || true
+    local d
+    for d in /dev/zram*; do
+        if [[ -b "$d" ]]; then
+            swapoff "$d" 2>/dev/null || true
+            zramctl --reset "$d" 2>/dev/null || true
+        fi
+    done
+
+    if has_cmd systemctl; then
+        cat <<EOF > /etc/systemd/system/zram-swap.service
+[Unit]
+Description=Configure ${zram_size} ZRAM swap device
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'modprobe zram && dev=\$(zramctl --find --size ${zram_size} --algorithm zstd 2>/dev/null || zramctl --find --size ${zram_size} --algorithm lz4) && mkswap "\$dev" && swapon -p 100 "\$dev"'
+ExecStop=/bin/sh -c 'for d in /dev/zram*; do [ -b "\$d" ] && swapoff "\$d" 2>/dev/null || true; [ -b "\$d" ] && zramctl --reset "\$d" 2>/dev/null || true; done'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload
+        systemctl disable zram-swap.service 2>/dev/null || true
+        if ! systemctl enable --now zram-swap.service; then
+            log_err "启动 zram-swap.service 失败，请检查 journalctl -u zram-swap.service。"
+            return 1
+        fi
+        log_ok "ZRAM (${zram_size}) 已启用并设为开机自启。"
+    else
+        local dev=""
+        dev=$(zramctl --find --size "${zram_size}" --algorithm zstd 2>/dev/null || zramctl --find --size "${zram_size}" --algorithm lz4) || {
+            log_err "创建 ZRAM 设备失败。"
+            return 1
+        }
+        mkswap "$dev" && swapon -p 100 "$dev" || { log_err "激活 ZRAM Swap 失败。"; return 1; }
+        log_ok "ZRAM (${zram_size}) 已启用（非 systemd 环境，未配置开机自启）。"
+    fi
+    zramctl || true
+}
+
 # 1. 系统管理主菜单
 sys_menu() {
     local sub=""
@@ -1252,6 +1438,7 @@ sys_menu() {
         printf '  %b6.%b  修改 SSH 连接端口\n' "$C_CYAN" "$C_RESET"
         printf '  %b7.%b  修改主机名\n' "$C_CYAN" "$C_RESET"
         printf '  %b8.%b  修改系统时区\n' "$C_CYAN" "$C_RESET"
+        printf '  %b9.%b  开启 / 调整 ZRAM 交换空间\n' "$C_CYAN" "$C_RESET"
         print_line "-" 52
         printf '  %b0.%b  返回主菜单\n' "$C_CYAN" "$C_RESET"
         print_line "-" 52
@@ -1269,6 +1456,7 @@ sys_menu() {
             6) sys_change_ssh_port; press_enter ;;
             7) sys_change_hostname; press_enter ;;
             8) sys_change_timezone ;;
+            9) sys_zram_configure; press_enter ;;
             0|q|Q) return 0 ;;
             "") continue ;;
             *) log_warn "无效选项: ${sub}"; sleep 1 ;;
@@ -1478,7 +1666,19 @@ _net_fw_status_line() {
     local active=()
     _fw_ufw_active       && active+=("ufw (已开启)")
     _fw_firewalld_active && active+=("firewalld (已开启)")
-    _fw_nft_active       && active+=("nftables (已开启)")
+    if _fw_nft_active; then
+        if [[ -f "$FW_STATE_FILE" ]]; then
+            local drop_pkts=""
+            drop_pkts=$(nft list chain inet filter input 2>/dev/null | awk '/counter packets .* drop/{s=$3} END{print s}')
+            if [[ -n "$drop_pkts" ]]; then
+                active+=("nftables (隐身模式 · 已拦截 ${drop_pkts} 包)")
+            else
+                active+=("nftables (隐身模式)")
+            fi
+        else
+            active+=("nftables (已开启)")
+        fi
+    fi
     if (( ${#active[@]} == 0 )) && _fw_iptables_has_rules; then
         local rules_cnt=0
         rules_cnt=$(iptables -S INPUT 2>/dev/null | grep -cE '^-A ' || true)
@@ -1688,16 +1888,20 @@ net_bbr_enable() {
     fi
 
     local f
-    for f in /etc/sysctl.conf /etc/sysctl.d/99-sysctl.conf /etc/sysctl.d/99-kejilion-bbr.conf; do
+    for f in /etc/sysctl.conf /etc/sysctl.d/99-sysctl.conf /etc/sysctl.d/99-kejilion-bbr.conf /etc/sysctl.d/99-bbr.conf; do
         [[ -f "$f" ]] && sed -i '/net\.core\.default_qdisc/d; /net\.ipv4\.tcp_congestion_control/d' "$f" 2>/dev/null || true
     done
+    rm -f /etc/sysctl.d/99-bbr.conf /etc/modules-load.d/bbr.conf
 
     mkdir -p /etc/sysctl.d /etc/modules-load.d
     cat > "$_net_bbr_conf" <<'EOF'
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
 EOF
-    printf 'sch_fq\n' > "$_net_bbr_mod_conf"
+    cat > "$_net_bbr_mod_conf" <<'EOF'
+tcp_bbr
+sch_fq
+EOF
 
     _net_apply_sysctl "$_net_bbr_conf" || true
 
@@ -1725,7 +1929,7 @@ net_bbr_disable() {
         return 0
     fi
 
-    rm -f "$_net_bbr_conf" "$_net_bbr_mod_conf" /etc/sysctl.d/99-kejilion-bbr.conf /etc/modules-load.d/tcpx-qdisc.conf
+    rm -f "$_net_bbr_conf" "$_net_bbr_mod_conf" /etc/sysctl.d/99-kejilion-bbr.conf /etc/sysctl.d/99-bbr.conf /etc/modules-load.d/bbr.conf /etc/modules-load.d/tcpx-qdisc.conf
     local f
     for f in /etc/sysctl.conf /etc/sysctl.d/99-sysctl.conf; do
         [[ -f "$f" ]] && sed -i '/net\.core\.default_qdisc/d; /net\.ipv4\.tcp_congestion_control/d' "$f" 2>/dev/null || true
@@ -2211,6 +2415,7 @@ net_menu() {
         printf '  %b7.%b  优化 DNS\n' "$C_CYAN" "$C_RESET"
         printf '  %b8.%b  打开防火墙\n' "$C_CYAN" "$C_RESET"
         printf '  %b9.%b  关闭防火墙\n' "$C_CYAN" "$C_RESET"
+        printf '  %b10.%b 隐身防火墙与白名单管理 (nftables)\n' "$C_CYAN" "$C_RESET"
         print_line "-" 52
         printf '  %b0.%b  返回主菜单\n' "$C_CYAN" "$C_RESET"
         print_line "-" 52
@@ -2231,6 +2436,7 @@ net_menu() {
             7) net_dns_menu ;;
             8) net_fw_enable; press_enter ;;
             9) net_fw_disable; press_enter ;;
+            10) fw_menu ;;
             0|q|Q) return 0 ;;
             "") continue ;;
             *) log_warn "无效选项: ${sub}"; sleep 1 ;;
@@ -3979,14 +4185,1554 @@ web_menu() {
 }
 
 # ============================================================================
+# 4. 防火墙与隐身加固（完整整合 vps-stealth-init / vps-init.sh）
+# 说明：100% 兼容原 /etc/vps-stealth-init.conf、/etc/vps-stealth-notes.tsv、
+#       /etc/vps-stealth-ports.tsv 与 /etc/nftables.conf，支持旧版无缝迁移。
+# ============================================================================
+
+FW_ALLOW_IPS=""
+FW_ALLOW_ASNS=""
+FW_ASN_PORTS="all"
+FW_AUTO_ADD_CURRENT_IP=1
+FW_CLEAN_LEGACY_IPTABLES=1
+FW_CONFIRM_ROLLBACK_SEC=0
+FW_DRY_RUN=0
+
+_fw_tty_read() {
+    local __var="$1"
+    local __prompt="$2"
+    local __val=""
+    if [[ -t 0 ]]; then
+        read -r -p "${__prompt}" __val || return 1
+    elif (: </dev/tty) 2>/dev/null; then
+        read -r -p "${__prompt}" __val </dev/tty || return 1
+    else
+        read -r -p "${__prompt}" __val || return 1
+    fi
+    __val="${__val//$'\r'/}"
+    printf -v "${__var}" '%s' "${__val}"
+}
+
+_fw_ensure_packages() {
+    local pkgs=("$@")
+    local missing=() p
+    for p in "${pkgs[@]}"; do
+        case "$p" in
+            nftables)
+                if has_cmd dpkg; then
+                    dpkg -s nftables >/dev/null 2>&1 || missing+=("nftables")
+                else
+                    has_cmd nft || missing+=("nftables")
+                fi
+                ;;
+            python3)
+                has_cmd python3 || missing+=("python3")
+                ;;
+            curl)
+                has_cmd curl || missing+=("curl")
+                ;;
+            *)
+                if has_cmd dpkg; then
+                    dpkg -s "$p" >/dev/null 2>&1 || missing+=("$p")
+                else
+                    has_cmd "$p" || missing+=("$p")
+                fi
+                ;;
+        esac
+    done
+
+    if (( ${#missing[@]} > 0 )); then
+        log_info "正在安装依赖包: ${missing[*]}"
+        if has_cmd apt-get; then
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq || return 1
+            DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" || return 1
+        elif has_cmd dnf; then
+            dnf install -y "${missing[@]}" || return 1
+        elif has_cmd yum; then
+            yum install -y "${missing[@]}" || return 1
+        elif has_cmd apk; then
+            apk add --no-cache "${missing[@]}" || return 1
+        elif has_cmd pacman; then
+            pacman -Sy --noconfirm "${missing[@]}" || return 1
+        elif has_cmd zypper; then
+            zypper install -y "${missing[@]}" || return 1
+        else
+            log_err "未找到支持的包管理器，请手动安装: ${missing[*]}"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+_fw_current_ssh_ip() {
+    if [[ -n "${SSH_CLIENT:-}" ]]; then
+        awk '{print $1}' <<<"${SSH_CLIENT}"
+    fi
+}
+
+_fw_normalize_csv() {
+    printf '%s\n' "${1:-}" | sed 's/，/,/g; s/[[:space:]]\+/,/g; s/,\+/,/g; s/^,//; s/,$//' | awk -F',' '{
+        out=""
+        for (i=1; i<=NF; i++) {
+            if ($i != "" && !seen[$i]++) {
+                out = (out ? out "," : "") $i
+            }
+        }
+        print out
+    }'
+}
+
+_fw_get_ip_note() {
+    local target="$1"
+    [[ -f "${FW_NOTES_FILE}" ]] || return 0
+    awk -F'\t' -v ip="${target}" '$1 == ip { note=substr($0, length($1)+2) } END { if (note != "") print note }' "${FW_NOTES_FILE}"
+}
+
+_fw_set_ip_note() {
+    local target="$1"
+    local raw_note="$2"
+    local clean_note tmp_notes
+    clean_note="$(printf '%s' "${raw_note}" | tr '\r\n\t' '   ' | sed 's/^ *//; s/ *$//')"
+    tmp_notes="$(mktemp /tmp/vps-notes.XXXXXX)" || return 1
+    if [[ -f "${FW_NOTES_FILE}" ]]; then
+        awk -F'\t' -v ip="${target}" '$1 != ip { print }' "${FW_NOTES_FILE}" > "${tmp_notes}"
+    fi
+    if [[ -n "${clean_note}" ]]; then
+        printf '%s\t%s\n' "${target}" "${clean_note}" >> "${tmp_notes}"
+    fi
+    mv -f "${tmp_notes}" "${FW_NOTES_FILE}" && chmod 600 "${FW_NOTES_FILE}"
+}
+
+_fw_del_ip_note() {
+    _fw_set_ip_note "$1" ""
+}
+
+_fw_validate_port_spec() {
+    local spec
+    spec="$(_fw_normalize_csv "$1" | tr '[:upper:]' '[:lower:]')"
+    [[ -z "${spec}" || "${spec}" == "all" || "${spec}" == "*" ]] && return 0
+    local toks=() tok p
+    IFS=',' read -ra toks <<<"${spec}"
+    for tok in "${toks[@]}"; do
+        p="${tok}"
+        if [[ "${tok}" == tcp:* || "${tok}" == udp:* ]]; then
+            p="${tok#*:}"
+        fi
+        if ! [[ "${p}" =~ ^[0-9]+$ ]] || (( 10#$p < 1 || 10#$p > 65535 )); then
+            return 1
+        fi
+    done
+    return 0
+}
+
+_fw_port_spec_allows_tcp() {
+    local spec="$1"
+    local port="$2"
+    spec="$(_fw_normalize_csv "${spec}" | tr '[:upper:]' '[:lower:]')"
+    [[ -z "${spec}" || "${spec}" == "all" || "${spec}" == "*" ]] && return 0
+    local toks=() tok
+    IFS=',' read -ra toks <<<"${spec}"
+    for tok in "${toks[@]}"; do
+        if [[ "${tok}" == "${port}" || "${tok}" == "tcp:${port}" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+_fw_get_ip_ports() {
+    local target="$1"
+    if [[ ! -f "${FW_PORTS_FILE}" ]]; then
+        echo "all"
+        return 0
+    fi
+    local val
+    val="$(awk -F'\t' -v ip="${target}" '$1 == ip { v=$2 } END { if (v != "") print v }' "${FW_PORTS_FILE}")"
+    echo "${val:-all}"
+}
+
+_fw_set_ip_ports() {
+    local target="$1"
+    local raw_spec="$2"
+    local clean_spec tmp_ports
+    clean_spec="$(_fw_normalize_csv "${raw_spec}" | tr '[:upper:]' '[:lower:]')"
+    [[ -z "${clean_spec}" || "${clean_spec}" == "*" ]] && clean_spec="all"
+    tmp_ports="$(mktemp /tmp/vps-ports.XXXXXX)" || return 1
+    if [[ -f "${FW_PORTS_FILE}" ]]; then
+        awk -F'\t' -v ip="${target}" '$1 != ip { print }' "${FW_PORTS_FILE}" > "${tmp_ports}"
+    fi
+    if [[ "${clean_spec}" != "all" ]]; then
+        printf '%s\t%s\n' "${target}" "${clean_spec}" >> "${tmp_ports}"
+    fi
+    mv -f "${tmp_ports}" "${FW_PORTS_FILE}" && chmod 600 "${FW_PORTS_FILE}"
+}
+
+_fw_del_ip_ports() {
+    _fw_set_ip_ports "$1" "all"
+}
+
+_fw_merge_port_spec() {
+    # Usage: _fw_merge_port_spec "<current_spec>" "<expr>"
+    # expr supports: +41253,udp:443 (append) | -35222 (remove) | 35222,41253 (overwrite) | all
+    CUR_SPEC_ENV="$1" EXPR_ENV="$2" python3 - <<'PYEOF'
+import os, sys
+
+cur_raw = (os.environ.get("CUR_SPEC_ENV") or "all").strip().lower()
+expr_raw = (os.environ.get("EXPR_ENV") or "").strip().lower()
+expr_raw = expr_raw.replace("，", ",")
+
+mode = "set"
+if expr_raw.startswith("+"):
+    mode = "add"
+    expr_raw = expr_raw[1:].strip()
+elif expr_raw.startswith("-"):
+    mode = "del"
+    expr_raw = expr_raw[1:].strip()
+
+def parse_ports(s):
+    s = (s or "").strip().lower()
+    if s in ("", "all", "*"):
+        return None
+    tcp, udp = set(), set()
+    for tok in [t.strip() for t in s.replace(" ", ",").split(",") if t.strip()]:
+        if tok.startswith("tcp:"):
+            p = int(tok[4:])
+            if not (1 <= p <= 65535):
+                raise ValueError(tok)
+            tcp.add(p)
+        elif tok.startswith("udp:"):
+            p = int(tok[4:])
+            if not (1 <= p <= 65535):
+                raise ValueError(tok)
+            udp.add(p)
+        else:
+            p = int(tok)
+            if not (1 <= p <= 65535):
+                raise ValueError(tok)
+            tcp.add(p)
+    return (tcp, udp)
+
+def fmt_ports(pair):
+    if pair is None:
+        return "all"
+    tcp, udp = pair
+    parts = [str(p) for p in sorted(tcp)] + [f"udp:{p}" for p in sorted(udp)]
+    return ",".join(parts)
+
+try:
+    cur = parse_ports(cur_raw)
+    delta = parse_ports(expr_raw)
+except Exception:
+    sys.exit(2)
+
+if mode == "set":
+    print(fmt_ports(delta))
+elif mode == "add":
+    if cur is None or delta is None:
+        print("all")
+    else:
+        print(fmt_ports((cur[0] | delta[0], cur[1] | delta[1])))
+elif mode == "del":
+    if cur is None:
+        sys.exit(3)
+    if delta is None:
+        sys.exit(4)
+    res = (cur[0] - delta[0], cur[1] - delta[1])
+    if not res[0] and not res[1]:
+        sys.exit(4)
+    print(fmt_ports(res))
+PYEOF
+}
+
+_fw_resolve_ip_selection() {
+    local raw="$1"
+    shift
+    local arr=("$@")
+    local count=${#arr[@]}
+    local norm
+    norm="$(_fw_normalize_csv "${raw}")"
+    [[ -z "${norm}" ]] && return 0
+
+    local norm_lower
+    norm_lower="$(printf '%s' "${norm}" | tr '[:upper:]' '[:lower:]')"
+    if [[ "${norm_lower}" == "all" || "${norm_lower}" == "*" ]]; then
+        printf '%s\n' "${arr[@]}"
+        return 0
+    fi
+
+    local toks=() picked=()
+    IFS=',' read -ra toks <<<"${norm}"
+    local tok i a b found item tmp
+    for tok in "${toks[@]}"; do
+        if [[ "${tok}" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            a="${BASH_REMATCH[1]}"
+            b="${BASH_REMATCH[2]}"
+            if (( a > b )); then
+                tmp="${a}"; a="${b}"; b="${tmp}"
+            fi
+            for (( i = a; i <= b; i++ )); do
+                if (( i >= 1 && i <= count )); then
+                    picked+=("${arr[$((i - 1))]}")
+                fi
+            done
+        elif [[ "${tok}" =~ ^[0-9]+$ ]]; then
+            if (( tok >= 1 && tok <= count )); then
+                picked+=("${arr[$((tok - 1))]}")
+            else
+                log_warn "编号超出范围: ${tok}（已忽略）"
+            fi
+        else
+            found=0
+            for item in "${arr[@]}"; do
+                if [[ "${item}" == "${tok}" ]]; then
+                    picked+=("${item}")
+                    found=1
+                    break
+                fi
+            done
+            if [[ "${found}" -eq 0 ]]; then
+                log_warn "未在列表中找到: ${tok}（已忽略）"
+            fi
+        fi
+    done
+
+    if (( ${#picked[@]} > 0 )); then
+        printf '%s\n' "${picked[@]}" | awk '!seen[$0]++'
+    fi
+}
+
+_fw_print_whitelist_table() {
+    local title="${1:-固定白名单}"
+    if [[ -z "${FW_ALLOW_IPS}" ]]; then
+        printf '  %s: %b(未设置)%b\n' "${title}" "$C_GRAY" "$C_RESET"
+        return 0
+    fi
+    local ip_arr=() cur_ip idx=1 item note pspec ptag tag
+    IFS=',' read -ra ip_arr <<<"${FW_ALLOW_IPS}"
+    cur_ip="$(_fw_current_ssh_ip)"
+    printf '  %s (共 %b%d%b 条):\n' "${title}" "$C_BOLD" "${#ip_arr[@]}" "$C_RESET"
+    for item in "${ip_arr[@]}"; do
+        note="$(_fw_get_ip_note "${item}")"
+        pspec="$(_fw_get_ip_ports "${item}")"
+        if [[ "${pspec}" == "all" ]]; then
+            ptag="${C_GRAY}[全端口]${C_RESET}"
+        else
+            ptag="${C_YELLOW}[端口: ${pspec}]${C_RESET}"
+        fi
+        tag=""
+        [[ -n "${cur_ip}" && "${item}" == "${cur_ip}" ]] && tag=" ${C_GREEN}[当前SSH]${C_RESET}"
+        printf '    %b%2d.%b %-20s' "$C_GREEN" "$idx" "$C_RESET" "$item"
+        if [[ -n "${note}" ]]; then
+            printf ' %b%b  %b# %s%b\n' "$ptag" "$tag" "$C_CYAN" "$note" "$C_RESET"
+        else
+            printf ' %b%b\n' "$ptag" "$tag"
+        fi
+        idx=$((idx + 1))
+    done
+}
+
+_fw_load_saved_state() {
+    FW_ALLOW_IPS=""
+    FW_ALLOW_ASNS=""
+    FW_ASN_PORTS="all"
+
+    if [[ -f "${FW_STATE_FILE}" ]]; then
+        local ALLOW_IPS="" ALLOW_ASNS="" ASN_PORTS="all" UPDATE_URL=""
+        # shellcheck disable=SC1090
+        source "${FW_STATE_FILE}" 2>/dev/null || true
+        FW_ALLOW_IPS="${ALLOW_IPS:-}"
+        FW_ALLOW_ASNS="${ALLOW_ASNS:-}"
+        FW_ASN_PORTS="${ASN_PORTS:-all}"
+        return 0
+    fi
+
+    # 兜底：若尚无状态文件但已有 /etc/nftables.conf，自动回读现有规则中的白名单与 ASN
+    if [[ -f /etc/nftables.conf ]] && has_cmd python3; then
+        local parsed=""
+        parsed="$(python3 - <<'PYEOF' 2>/dev/null || true
+import re, shlex
+try:
+    txt = open("/etc/nftables.conf", "r", encoding="utf-8").read()
+except Exception:
+    raise SystemExit(0)
+
+ips = []
+for sname in re.findall(r"set\s+((?:whitelist|wl_p\d+)_v[46])\s*\{([^}]*elements\s*=\s*\{[^}]*\})", txt, re.S):
+    em = re.search(r"elements\s*=\s*\{([^}]*)\}", sname[1], re.S)
+    if em:
+        for x in em.group(1).split(","):
+            x = x.strip()
+            if x and x not in ips:
+                ips.append(x)
+
+asns = sorted(set(re.findall(r"set\s+asn_(\d+)_v[46]\b", txt)))
+asns = [f"AS{a}" for a in asns]
+
+ports_parts = []
+for pm in re.finditer(r"@asn_\d+_v4\s+(tcp|udp)\s+dport\s+(\{[^}]+\}|\d+)", txt):
+    proto = pm.group(1)
+    pstr = pm.group(2).strip("{} ").replace(" ", "")
+    for p in pstr.split(","):
+        if not p:
+            continue
+        tok = p if proto == "tcp" else f"udp:{p}"
+        if tok not in ports_parts:
+            ports_parts.append(tok)
+ports = ",".join(ports_parts) if ports_parts else "all"
+
+print(f"FW_ALLOW_IPS={shlex.quote(','.join(ips))}")
+print(f"FW_ALLOW_ASNS={shlex.quote(','.join(asns))}")
+print(f"FW_ASN_PORTS={shlex.quote(ports)}")
+PYEOF
+)"
+        if [[ -n "${parsed}" ]]; then
+            eval "${parsed}"
+        fi
+    fi
+}
+
+_fw_save_state() {
+    cat <<EOF > "${FW_STATE_FILE}"
+# Saved by mybox (compatible with vps-stealth-init)
+ALLOW_IPS="${FW_ALLOW_IPS}"
+ALLOW_ASNS="${FW_ALLOW_ASNS}"
+ASN_PORTS="${FW_ASN_PORTS}"
+UPDATE_URL="${SCRIPT_URL}"
+EOF
+    chmod 600 "${FW_STATE_FILE}"
+}
+
+_fw_clean_legacy_iptables() {
+    if has_cmd crontab; then
+        if crontab -l >/tmp/vps_init_cron.old 2>/dev/null; then
+            grep -vE '^@reboot\s+(iptables-restore|ip6tables-restore)\s+<\s+/etc/iptables/rules\.v[46]\s*$' /tmp/vps_init_cron.old > /tmp/vps_init_cron.new || true
+            if [[ -s /tmp/vps_init_cron.new ]]; then
+                crontab /tmp/vps_init_cron.new 2>/dev/null || true
+            else
+                crontab -r 2>/dev/null || true
+            fi
+            rm -f /tmp/vps_init_cron.old /tmp/vps_init_cron.new
+        fi
+    fi
+    rm -f /etc/iptables/rules.v4 /etc/iptables/rules.v6
+    rmdir /etc/iptables 2>/dev/null || true
+}
+
+_fw_ensure_ssh_port_allowed() {
+    local port="$1"
+    local cur_ip=""
+    cur_ip="$(_fw_current_ssh_ip)"
+    [[ -n "${cur_ip}" ]] || return 0
+    _fw_load_saved_state
+    [[ -n "${FW_ALLOW_IPS}" ]] || return 0
+    if [[ ",${FW_ALLOW_IPS}," == *",${cur_ip},"* ]]; then
+        local cur_p="" merged_p=""
+        cur_p="$(_fw_get_ip_ports "${cur_ip}")"
+        if ! _fw_port_spec_allows_tcp "${cur_p}" "${port}"; then
+            merged_p="$(_fw_merge_port_spec "${cur_p}" "+${port}" 2>/dev/null || true)"
+            if [[ -n "${merged_p}" ]]; then
+                _fw_set_ip_ports "${cur_ip}" "${merged_p}"
+                FW_CONFIRM_ROLLBACK_SEC=0
+                if _fw_build_and_apply_nftables; then
+                    log_ok "已在隐身防火墙为当前 SSH 来源 IP (${cur_ip}) 自动放行 TCP ${port}"
+                fi
+            fi
+        fi
+    fi
+}
+
+_fw_build_and_apply_nftables() {
+    if ! is_root; then
+        log_err "该功能需要 root 权限运行，请使用 sudo 或切换到 root 用户。"
+        return 1
+    fi
+    _fw_ensure_packages nftables python3 curl || return 1
+
+    local cur_ip combined_ips
+    cur_ip="$(_fw_current_ssh_ip)"
+    combined_ips="$(_fw_normalize_csv "${FW_ALLOW_IPS}")"
+    if [[ "${FW_AUTO_ADD_CURRENT_IP}" -eq 1 && -n "${cur_ip}" ]]; then
+        if [[ ",${combined_ips}," != *",${cur_ip},"* ]]; then
+            log_warn "自动将当前 SSH 来源 IP (${cur_ip}) 加入白名单以防锁死。"
+            combined_ips="$(_fw_normalize_csv "${combined_ips:+${combined_ips},}${cur_ip}")"
+        fi
+    fi
+
+    if [[ -z "${combined_ips}" ]]; then
+        log_err "白名单 IP 不能为空，已拒绝应用默认 DROP 防火墙！"
+        return 1
+    fi
+
+    FW_ALLOW_IPS="${combined_ips}"
+    log_info "正在生成 /etc/nftables.conf（固定 IP: ${FW_ALLOW_IPS}；ASN: ${FW_ALLOW_ASNS:-无}；ASN 端口: ${FW_ASN_PORTS}）..."
+
+    if ! ALLOW_IPS_ENV="${FW_ALLOW_IPS}" \
+        ALLOW_ASNS_ENV="${FW_ALLOW_ASNS}" \
+        ASN_PORTS_ENV="${FW_ASN_PORTS}" \
+        PORTS_FILE_ENV="${FW_PORTS_FILE}" \
+        python3 - <<'PYEOF'
+import datetime
+import ipaddress
+import json
+import os
+import re
+import urllib.request
+
+allow_ips_raw = [x.strip() for x in os.environ["ALLOW_IPS_ENV"].split(",") if x.strip()]
+allow_asns_raw = [x.strip().upper() for x in os.environ["ALLOW_ASNS_ENV"].split(",") if x.strip()]
+asn_ports_raw = os.environ["ASN_PORTS_ENV"].strip().lower()
+ports_file = os.environ.get("PORTS_FILE_ENV", "")
+
+ip_ports_map = {}
+if ports_file and os.path.isfile(ports_file):
+    with open(ports_file, "r", encoding="utf-8") as pf:
+        for line in pf:
+            line = line.rstrip("\r\n")
+            if "\t" in line:
+                k, v = line.split("\t", 1)
+                ip_ports_map[k.strip()] = v.strip().lower()
+
+def canonical_port_spec(spec):
+    spec = (spec or "").strip().lower()
+    if spec in ("", "all", "*"):
+        return "all"
+    tcp_p, udp_p = set(), set()
+    for tok in [t.strip() for t in spec.split(",") if t.strip()]:
+        if tok.startswith("tcp:"):
+            tcp_p.add(int(tok[4:]))
+        elif tok.startswith("udp:"):
+            udp_p.add(int(tok[4:]))
+        else:
+            tcp_p.add(int(tok))
+    parts = [f"tcp:{p}" for p in sorted(tcp_p)] + [f"udp:{p}" for p in sorted(udp_p)]
+    return ",".join(parts) if parts else "all"
+
+wl_all_v4, wl_all_v6 = [], []
+wl_scoped = {}
+for item in allow_ips_raw:
+    net = ipaddress.ip_network(item, strict=False)
+    spec = canonical_port_spec(ip_ports_map.get(item, "all"))
+    if spec == "all":
+        if net.version == 4:
+            wl_all_v4.append(net)
+        else:
+            wl_all_v6.append(net)
+    else:
+        wl_scoped.setdefault((net.version, spec), []).append(net)
+
+wl_v4 = [str(n) if n.prefixlen < 32 else str(n.network_address) for n in ipaddress.collapse_addresses(wl_all_v4)]
+wl_v6 = [str(n) if n.prefixlen < 128 else str(n.network_address) for n in ipaddress.collapse_addresses(wl_all_v6)]
+
+def fetch_asn_prefixes(asn):
+    if not re.match(r"^AS[0-9]+$", asn):
+        if re.match(r"^[0-9]+$", asn):
+            asn = "AS" + asn
+        else:
+            raise ValueError(f"无效的 ASN 格式: {asn}")
+    url = f"https://stat.ripe.net/data/announced-prefixes/data.json?resource={asn}"
+    req = urllib.request.Request(url, headers={"User-Agent": "mybox-stealth-fw/1.0"})
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    prefixes = [p["prefix"] for p in payload.get("data", {}).get("prefixes", []) if "prefix" in p]
+    v4_nets, v6_nets = [], []
+    for p in prefixes:
+        net = ipaddress.ip_network(p, strict=False)
+        if net.version == 4:
+            v4_nets.append(net)
+        else:
+            v6_nets.append(net)
+    v4_col = list(ipaddress.collapse_addresses(v4_nets))
+    v6_col = list(ipaddress.collapse_addresses(v6_nets))
+    v4_total = sum(n.num_addresses for n in v4_col)
+    print(f"[INFO] {asn}: {len(v4_nets)} -> {len(v4_col)} 段 IPv4 ({v4_total} IPs); {len(v6_nets)} -> {len(v6_col)} 段 IPv6")
+    return asn, [str(n) for n in v4_col], [str(n) for n in v6_col], v4_total
+
+def build_port_matchers(spec):
+    if spec in ("", "all", "*"):
+        return [""]
+    tcp_ports, udp_ports = [], []
+    for tok in [t.strip() for t in spec.split(",") if t.strip()]:
+        if tok.startswith("tcp:"):
+            tcp_ports.append(int(tok[4:]))
+        elif tok.startswith("udp:"):
+            udp_ports.append(int(tok[4:]))
+        else:
+            tcp_ports.append(int(tok))
+    matchers = []
+    if tcp_ports:
+        p = str(tcp_ports[0]) if len(tcp_ports) == 1 else "{ " + ", ".join(map(str, sorted(set(tcp_ports)))) + " }"
+        matchers.append(f"tcp dport {p} ")
+    if udp_ports:
+        p = str(udp_ports[0]) if len(udp_ports) == 1 else "{ " + ", ".join(map(str, sorted(set(udp_ports)))) + " }"
+        matchers.append(f"udp dport {p} ")
+    return matchers
+
+def fmt_set(name, addr_type, elems, comment=""):
+    lines = []
+    if comment:
+        lines.append(f"    # {comment}")
+    lines.append(f"    set {name} {{")
+    lines.append(f"        type {addr_type}")
+    lines.append("        flags interval")
+    lines.append("        auto-merge")
+    lines.append("        elements = {")
+    for e in elems:
+        lines.append(f"            {e},")
+    lines.append("        }")
+    lines.append("    }")
+    return "\n".join(lines)
+
+today = datetime.date.today().isoformat()
+sets_blocks = []
+input_rules = []
+
+if wl_v4:
+    sets_blocks.append(fmt_set("whitelist_v4", "ipv4_addr", wl_v4, "Fixed IPv4 whitelist (all ports + Ping)"))
+    input_rules.append("        ip saddr @whitelist_v4 counter accept")
+if wl_v6:
+    sets_blocks.append(fmt_set("whitelist_v6", "ipv6_addr", wl_v6, "Fixed IPv6 whitelist (all ports + Ping)"))
+    input_rules.append("        ip6 saddr @whitelist_v6 counter accept")
+
+scoped_idx = 1
+for (ver, spec), nets in sorted(wl_scoped.items()):
+    col = [str(n) if n.prefixlen < (32 if ver == 4 else 128) else str(n.network_address) for n in ipaddress.collapse_addresses(nets)]
+    sname = f"wl_p{scoped_idx}_v{ver}"
+    atype = "ipv4_addr" if ver == 4 else "ipv6_addr"
+    proto_kw = "ip" if ver == 4 else "ip6"
+    sets_blocks.append(fmt_set(sname, atype, col, f"Fixed IPv{ver} whitelist (ports: {spec})"))
+    for pm in build_port_matchers(spec):
+        input_rules.append(f"        {proto_kw} saddr @{sname} {pm}counter accept")
+    scoped_idx += 1
+
+port_matchers = build_port_matchers(asn_ports_raw)
+for raw_asn in allow_asns_raw:
+    asn, v4_list, v6_list, v4_total = fetch_asn_prefixes(raw_asn)
+    num = asn[2:]
+    if v4_list:
+        sets_blocks.append(fmt_set(f"asn_{num}_v4", "ipv4_addr", v4_list, f"{asn} IPv4 ({v4_total} IPs, RIPEstat {today})"))
+        for pm in port_matchers:
+            input_rules.append(f"        ip saddr @asn_{num}_v4 {pm}counter accept")
+    if v6_list:
+        sets_blocks.append(fmt_set(f"asn_{num}_v6", "ipv6_addr", v6_list, f"{asn} IPv6 (RIPEstat {today})"))
+        for pm in port_matchers:
+            input_rules.append(f"        ip6 saddr @asn_{num}_v6 {pm}counter accept")
+
+sets_section = "\n\n".join(sets_blocks)
+rules_section = "\n".join(input_rules)
+
+conf = f"""#!/usr/sbin/nft -f
+# Generated by mybox (vps-stealth-init) on {today}
+
+flush ruleset
+
+table inet filter {{
+{sets_section}
+
+    chain input {{
+        type filter hook input priority filter; policy drop;
+
+        # 1. Local loopback
+        iifname "lo" accept
+
+        # 2. Established and related traffic (active SSH, outbound WARP/DNS/APT/agents)
+        ct state established,related accept
+
+        # 3. Silently drop invalid packets (FIN/NULL/Xmas/spoofed scan probes)
+        ct state invalid drop
+
+        # 4. Whitelisted IPs & ASNs
+{rules_section}
+
+        # 5. Essential stateless PMTUD & IPv6 NDP (no echo-request/Ping from non-whitelist)
+        ip protocol icmp icmp type {{ destination-unreachable, time-exceeded, parameter-problem }} accept
+        meta l4proto icmpv6 icmpv6 type {{ destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert }} accept
+
+        # 6. Silently drop everything else with counter
+        counter drop
+    }}
+
+    chain forward {{
+        type filter hook forward priority filter; policy drop;
+    }}
+
+    chain output {{
+        type filter hook output priority filter; policy accept;
+    }}
+}}
+"""
+
+with open("/etc/.nftables.conf.new", "w", encoding="utf-8") as f:
+    f.write(conf)
+PYEOF
+    then
+        log_err "生成 nftables 规则失败（请检查 IP/CIDR/ASN 格式或网络连接）。"
+        rm -f /etc/.nftables.conf.new
+        return 1
+    fi
+
+    if ! nft -c -f /etc/.nftables.conf.new; then
+        log_err "候选 nftables 规则语法校验未通过，未修改现有防火墙！"
+        rm -f /etc/.nftables.conf.new
+        return 1
+    fi
+    log_ok "候选 nftables 规则语法校验通过。"
+
+    if [[ "${FW_DRY_RUN}" -eq 1 ]]; then
+        log_warn "--dry-run 模式：已保留 /etc/.nftables.conf.new，未实际应用。"
+        return 0
+    fi
+
+    if [[ -f /etc/nftables.conf ]]; then
+        cp -a /etc/nftables.conf /tmp/nftables.conf.bak.vps-init
+    fi
+
+    if (( FW_CONFIRM_ROLLBACK_SEC > 0 )) && has_cmd systemd-run; then
+        log_info "已挂起 ${FW_CONFIRM_ROLLBACK_SEC} 秒防锁死自动回滚定时器..."
+        systemctl stop vps-init-nft-rollback.timer 2>/dev/null || true
+        systemctl reset-failed vps-init-nft-rollback.service 2>/dev/null || true
+        if [[ -f /tmp/nftables.conf.bak.vps-init ]]; then
+            systemd-run --unit=vps-init-nft-rollback --on-active="${FW_CONFIRM_ROLLBACK_SEC}s" \
+                /bin/sh -c 'cp -a /tmp/nftables.conf.bak.vps-init /etc/nftables.conf && /usr/sbin/nft -f /etc/nftables.conf' >/dev/null 2>&1 || true
+        else
+            systemd-run --unit=vps-init-nft-rollback --on-active="${FW_CONFIRM_ROLLBACK_SEC}s" \
+                /usr/sbin/nft flush ruleset >/dev/null 2>&1 || true
+        fi
+    fi
+
+    mv -f /etc/.nftables.conf.new /etc/nftables.conf || return 1
+    chmod 755 /etc/nftables.conf
+
+    if has_cmd systemctl; then
+        systemctl enable nftables >/dev/null 2>&1 || true
+        if systemctl is-active --quiet nftables; then
+            systemctl reload nftables || systemctl restart nftables || {
+                log_err "重载 nftables 失败，正在尝试回滚..."
+                [[ -f /tmp/nftables.conf.bak.vps-init ]] && cp -a /tmp/nftables.conf.bak.vps-init /etc/nftables.conf && nft -f /etc/nftables.conf 2>/dev/null || true
+                return 1
+            }
+        else
+            systemctl start nftables || {
+                log_err "启动 nftables 失败，正在尝试回滚..."
+                [[ -f /tmp/nftables.conf.bak.vps-init ]] && cp -a /tmp/nftables.conf.bak.vps-init /etc/nftables.conf && nft -f /etc/nftables.conf 2>/dev/null || true
+                return 1
+            }
+        fi
+    else
+        nft -f /etc/nftables.conf || {
+            log_err "应用 /etc/nftables.conf 失败，正在尝试回滚..."
+            [[ -f /tmp/nftables.conf.bak.vps-init ]] && cp -a /tmp/nftables.conf.bak.vps-init /etc/nftables.conf && nft -f /etc/nftables.conf 2>/dev/null || true
+            return 1
+        }
+    fi
+
+    _fw_save_state
+    log_ok "nftables 规则已生效并设为开机自启。"
+
+    if (( FW_CONFIRM_ROLLBACK_SEC > 0 )) && has_cmd systemd-run; then
+        log_warn "请立刻测试新建 SSH 连接！在 ${FW_CONFIRM_ROLLBACK_SEC} 秒内按 [回车] 确认保留，否则自动回滚..."
+        local _ok=""
+        if read -r -t "${FW_CONFIRM_ROLLBACK_SEC}" _ok </dev/tty; then
+            systemctl stop vps-init-nft-rollback.timer 2>/dev/null || true
+            systemctl reset-failed vps-init-nft-rollback.service 2>/dev/null || true
+            rm -f /tmp/nftables.conf.bak.vps-init
+            log_ok "已确认保留规则，自动回滚定时器已取消。"
+        else
+            log_err "超时未确认，定时器将自动回滚原规则。"
+            return 1
+        fi
+    else
+        rm -f /tmp/nftables.conf.bak.vps-init
+    fi
+
+    if [[ "${FW_CLEAN_LEGACY_IPTABLES}" -eq 1 ]]; then
+        _fw_clean_legacy_iptables
+    fi
+    return 0
+}
+
+fw_verify_summary() {
+    printf '\n%b==================== 系统状态验收 ====================%b\n' "$C_BOLD" "$C_RESET"
+    if has_cmd systemctl; then
+        printf '%b• 异常服务 (systemctl --failed):%b\n' "$C_CYAN" "$C_RESET"
+        systemctl --failed --no-pager || true
+    fi
+    printf '%b• BBR / FQ:%b\n' "$C_CYAN" "$C_RESET"
+    sysctl net.core.default_qdisc net.ipv4.tcp_congestion_control 2>/dev/null || true
+    printf '%b• ZRAM / 内存:%b\n' "$C_CYAN" "$C_RESET"
+    if has_cmd zramctl && [[ -n "$(zramctl --noheadings 2>/dev/null || true)" ]]; then
+        zramctl
+    else
+        printf '  (未启用 ZRAM)\n'
+    fi
+    has_cmd free && free -h || true
+    printf '%b• 监听端口:%b\n' "$C_CYAN" "$C_RESET"
+    has_cmd ss && ss -tulnp || true
+    if has_cmd nft; then
+        printf '%b• nftables 活动表:%b\n' "$C_CYAN" "$C_RESET"
+        nft list tables 2>/dev/null || true
+        printf '%b• nftables input 链与计数:%b\n' "$C_CYAN" "$C_RESET"
+        nft list chain inet filter input 2>/dev/null || printf '  (未配置 inet filter)\n'
+    else
+        printf '%b• nftables 未安装%b\n' "$C_YELLOW" "$C_RESET"
+    fi
+    printf '%b======================================================%b\n' "$C_BOLD" "$C_RESET"
+}
+
+# 检测是否存在旧版独立 vps-init.sh
+_fw_is_legacy_vps_init() {
+    if [[ -f "$FW_LEGACY_BIN" && ! -L "$FW_LEGACY_BIN" ]]; then
+        grep -q 'vps-stealth-init' "$FW_LEGACY_BIN" 2>/dev/null && return 0
+    fi
+    if [[ -L "$FW_SHORTCUT_BIN" ]]; then
+        local target=""
+        target="$(readlink -f "$FW_SHORTCUT_BIN" 2>/dev/null || true)"
+        if [[ -n "$target" && "$target" != "$(readlink -f "$INSTALL_BIN" 2>/dev/null || echo "$INSTALL_BIN")" ]]; then
+            grep -q 'vps-stealth-init' "$target" 2>/dev/null && return 0
+        fi
+    fi
+    return 1
+}
+
+# 同步 fw / vps-init 快捷命令并无缝迁移旧版 vps-init.sh
+_sync_fw_shortcuts() {
+    [[ -x "$INSTALL_BIN" ]] || return 0
+    local migrated=0 inst_real=""
+    inst_real="$(readlink -f "$INSTALL_BIN" 2>/dev/null || echo "$INSTALL_BIN")"
+
+    # 1. 检测并无缝迁移旧版独立 /usr/local/bin/vps-init
+    if [[ -f "$FW_LEGACY_BIN" && ! -L "$FW_LEGACY_BIN" ]] && grep -q 'vps-stealth-init' "$FW_LEGACY_BIN" 2>/dev/null; then
+        if is_root; then
+            cp -p "$FW_LEGACY_BIN" /etc/vps-stealth-init.legacy.bak 2>/dev/null || true
+        fi
+        ln -sf "$INSTALL_BIN" "$FW_LEGACY_BIN" 2>/dev/null && migrated=1
+    elif [[ -L "$FW_LEGACY_BIN" ]]; then
+        local leg_real=""
+        leg_real="$(readlink -f "$FW_LEGACY_BIN" 2>/dev/null || true)"
+        if [[ "$leg_real" != "$inst_real" ]]; then
+            ln -sf "$INSTALL_BIN" "$FW_LEGACY_BIN" 2>/dev/null && migrated=1
+        fi
+    fi
+
+    # 2. 创建或更新 fw -> mb（不覆盖非本工具的未知二进制）
+    if [[ ! -e "$FW_SHORTCUT_BIN" && ! -L "$FW_SHORTCUT_BIN" ]]; then
+        ln -sf "$INSTALL_BIN" "$FW_SHORTCUT_BIN" 2>/dev/null || true
+    elif [[ -L "$FW_SHORTCUT_BIN" ]]; then
+        local fw_target=""
+        fw_target="$(readlink "$FW_SHORTCUT_BIN" 2>/dev/null || true)"
+        if [[ "$fw_target" == *vps-init* || "$fw_target" == *mybox* || "$fw_target" == "$INSTALL_BIN" || ! -e "$FW_SHORTCUT_BIN" ]]; then
+            if [[ "$fw_target" != "$INSTALL_BIN" ]]; then
+                ln -sf "$INSTALL_BIN" "$FW_SHORTCUT_BIN" 2>/dev/null && migrated=1
+            fi
+        fi
+    elif [[ -f "$FW_SHORTCUT_BIN" ]] && grep -q 'vps-stealth-init' "$FW_SHORTCUT_BIN" 2>/dev/null; then
+        ln -sf "$INSTALL_BIN" "$FW_SHORTCUT_BIN" 2>/dev/null && migrated=1
+    fi
+
+    # 3. 同步状态文件中的 UPDATE_URL（保留原有 ALLOW_IPS / ALLOW_ASNS / ASN_PORTS 不动）
+    if (( migrated )) && [[ -f "$FW_STATE_FILE" ]] && grep -q 'a1195992737/Firewall' "$FW_STATE_FILE" 2>/dev/null; then
+        _fw_load_saved_state
+        _fw_save_state 2>/dev/null || true
+    fi
+
+    if (( migrated )); then
+        log_ok "已自动将旧版 vps-init / fw 无缝迁移至 ${TOOL_NAME} (${INSTALL_BIN})！"
+        log_info "原有白名单配置 (${FW_STATE_FILE} / ${FW_PORTS_FILE} / ${FW_NOTES_FILE}) 与 nftables 规则均已完整保留。"
+    fi
+}
+
+fw_migrate_legacy() {
+    if ! is_root; then
+        log_err "迁移快捷命令需要 root 权限运行。"
+        return 1
+    fi
+    print_section "无缝迁移旧版 vps-init.sh 到 mybox"
+    if [[ ! -x "$INSTALL_BIN" ]]; then
+        install_shortcut || return 1
+    fi
+    _fw_load_saved_state
+    local had_legacy=0
+    _fw_is_legacy_vps_init && had_legacy=1
+    _sync_fw_shortcuts
+
+    # 确保 vps-init 与 fw 均指向 mb
+    ln -sf "$INSTALL_BIN" "$FW_SHORTCUT_BIN"
+    if [[ -f "$FW_LEGACY_BIN" && ! -L "$FW_LEGACY_BIN" ]]; then
+        if grep -q 'vps-stealth-init' "$FW_LEGACY_BIN" 2>/dev/null; then
+            cp -p "$FW_LEGACY_BIN" /etc/vps-stealth-init.legacy.bak 2>/dev/null || true
+            ln -sf "$INSTALL_BIN" "$FW_LEGACY_BIN"
+        fi
+    elif [[ ! -e "$FW_LEGACY_BIN" || -L "$FW_LEGACY_BIN" ]]; then
+        ln -sf "$INSTALL_BIN" "$FW_LEGACY_BIN"
+    fi
+
+    if [[ -f "$FW_STATE_FILE" ]] && grep -q 'a1195992737/Firewall' "$FW_STATE_FILE" 2>/dev/null; then
+        _fw_save_state
+    fi
+
+    if (( had_legacy )); then
+        log_ok "迁移完成！原脚本已备份至 /etc/vps-stealth-init.legacy.bak。"
+    else
+        log_ok "快捷命令已就绪: mb / fw / vps-init -> ${INSTALL_BIN}"
+    fi
+    _fw_print_whitelist_table "已继承固定白名单"
+    printf '  已继承 ASN: %s (端口: %s)\n' "${FW_ALLOW_ASNS:-无}" "${FW_ASN_PORTS}"
+}
+
+_fw_show_dashboard() {
+    _fw_load_saved_state
+    local os_name ssh_port bbr_cc qdisc zram_info nft_state drop_cnt dirty_tables cur_ip host_ip
+    os_name="$(awk -F= '/^PRETTY_NAME=/{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null || uname -s)"
+    ssh_port="$(_ssh_current_ports)"
+    bbr_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '?')"
+    qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || echo '?')"
+    zram_info="$(zramctl --noheadings --output NAME,ALGORITHM,DISKSIZE 2>/dev/null | awk 'NR==1{print $1" ("$2", "$3")"}')"
+    [[ -z "${zram_info}" ]] && zram_info="未启用"
+    cur_ip="$(_fw_current_ssh_ip)"
+    [[ -z "${cur_ip}" ]] && cur_ip="本地控制台"
+    host_ip="$(ip -4 -o addr show scope global 2>/dev/null | awk 'NR==1{split($4,a,"/"); print a[1]}')"
+
+    if _fw_nft_active; then
+        local en_state="未知"
+        has_cmd systemctl && en_state="$(systemctl is-enabled nftables 2>/dev/null || echo no)"
+        nft_state="${C_GREEN}运行中 (开机自启: ${en_state})${C_RESET}"
+        drop_cnt="$(nft list chain inet filter input 2>/dev/null | awk '/counter packets .* drop/{s=$3" 包 / "$5" 字节"} END{print (s?s:"0")}')"
+        dirty_tables="$(nft list tables 2>/dev/null | grep -v '^table inet filter$' | tr '\n' ' ' || true)"
+    else
+        nft_state="${C_RED}未启用${C_RESET}"
+        drop_cnt="-"
+        dirty_tables=""
+    fi
+
+    printf '%b╔══════════════════════════════════════════════════════════╗%b\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
+    printf '%b║         防火墙与隐身加固管理面板 (mybox v%s)          ║%b\n' "${C_BOLD}${C_CYAN}" "${TOOL_VERSION}" "$C_RESET"
+    printf '%b╚══════════════════════════════════════════════════════════╝%b\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
+    printf '  系统环境  : %s\n' "${os_name}"
+    printf '  本机 IP   : %s    当前 SSH 来源: %b%s%b\n' "${host_ip:-未知}" "$C_GREEN" "${cur_ip}" "$C_RESET"
+    printf '  SSH 端口  : %b%s%b    拥塞控制: %b%s + %s%b\n' "$C_BOLD" "${ssh_port}" "$C_RESET" "$C_BOLD" "${bbr_cc}" "${qdisc}" "$C_RESET"
+    printf '  ZRAM Swap : %b%s%b\n' "$C_BOLD" "${zram_info}" "$C_RESET"
+    printf '  防火墙    : %b    已静默拦截: %b%s%b\n' "${nft_state}" "$C_YELLOW" "${drop_cnt}" "$C_RESET"
+    printf '  ASN 白名单: %b  %b(端口: %s)%b\n' "${FW_ALLOW_ASNS:-${C_GRAY}(未设置)${C_RESET}}" "$C_GRAY" "${FW_ASN_PORTS}" "$C_RESET"
+    printf '  快捷命令  : %bmb%b / %bfw%b / %bvps-init%b\n' "$C_GREEN" "$C_RESET" "$C_GREEN" "$C_RESET" "$C_GREEN" "$C_RESET"
+    _fw_print_whitelist_table "固定白名单"
+    if _fw_is_legacy_vps_init; then
+        printf '  %b⚠ 检测到旧版独立 vps-init.sh，建议选 12 -> 5 一键无缝迁移至 mybox%b\n' "$C_YELLOW" "$C_RESET"
+    fi
+    if [[ -n "${dirty_tables}" ]]; then
+        printf '  %b⚠ 检测到外部脚本残留表: %s(建议选 9 一键清理)%b\n' "$C_YELLOW" "${dirty_tables}" "$C_RESET"
+    fi
+}
+
+fw_quick_init() {
+    if ! is_root; then
+        log_err "该功能需要 root 权限运行，请使用 sudo 或切换到 root 用户。"
+        return 1
+    fi
+    _fw_load_saved_state
+    local cur_ip def_ips in_ips="" in_asns="" in_ports="" in_ssh="" in_zram="" in_bbr="" in_rb="" go=""
+    cur_ip="$(_fw_current_ssh_ip)"
+    def_ips="${FW_ALLOW_IPS:-${cur_ip}}"
+
+    printf '\n%b>>> 一键全新 VPS 初始化（直接回车使用括号内默认值）%b\n\n' "$C_BOLD" "$C_RESET"
+
+    _fw_tty_read in_ssh  "1) SSH 目标端口 [默认 55555，输入 skip 跳过]: " || return 0
+    in_ssh="${in_ssh:-55555}"
+
+    _fw_tty_read in_zram "2) ZRAM 大小 [默认 1G，输入 skip 跳过]: " || return 0
+    in_zram="${in_zram:-1G}"
+
+    _fw_tty_read in_bbr  "3) 是否开启 BBR + FQ? [Y/n]: " || return 0
+    in_bbr="${in_bbr:-Y}"
+
+    _fw_tty_read in_ips  "4) 固定白名单 IP（逗号分隔，全端口放行）[默认 ${def_ips:-必填}]: " || return 0
+    in_ips="${in_ips:-${def_ips}}"
+
+    _fw_tty_read in_asns "5) 附加 ASN 白名单（如 AS134972,AS41378，留空不加）[默认 ${FW_ALLOW_ASNS:-无}]: " || return 0
+    in_asns="${in_asns:-${FW_ALLOW_ASNS}}"
+
+    in_ports="${FW_ASN_PORTS}"
+    if [[ -n "${in_asns}" ]]; then
+        _fw_tty_read in_ports "6) 上述 ASN 放行端口（如 35222 或 all）[默认 ${FW_ASN_PORTS:-all}]: " || return 0
+        in_ports="${in_ports:-${FW_ASN_PORTS:-all}}"
+    fi
+
+    _fw_tty_read in_rb   "7) 是否开启 90 秒防火墙防锁死确认回滚? [y/N]: " || return 0
+
+    printf '\n%b即将执行：SSH=%s | ZRAM=%s | BBR=%s | 固定IP=%s | ASN=%s(%s)%b\n' \
+        "$C_YELLOW" "${in_ssh}" "${in_zram}" "${in_bbr}" "${in_ips}" "${in_asns:-无}" "${in_ports}" "$C_RESET"
+    _fw_tty_read go "确认开始执行? [Y/n]: " || return 0
+    [[ "${go:-Y}" =~ ^[Nn]$ ]] && { log_warn "已取消。"; return 0; }
+
+    if [[ "${in_bbr}" =~ ^[Yy]$ ]]; then
+        net_bbr_enable || log_warn "BBR 配置未完全生效，继续执行后续步骤..."
+    fi
+    if [[ "${in_zram}" != "skip" && "${in_zram}" != "0" ]]; then
+        sys_zram_configure "${in_zram}" || log_warn "ZRAM 配置失败，继续执行后续步骤..."
+    fi
+    if [[ "${in_ssh}" != "skip" ]]; then
+        sys_change_ssh_port "${in_ssh}" || log_warn "SSH 端口修改未完成，继续配置防火墙..."
+    fi
+
+    FW_ALLOW_IPS="${in_ips}"
+    FW_ALLOW_ASNS="${in_asns}"
+    FW_ASN_PORTS="${in_ports}"
+    FW_CONFIRM_ROLLBACK_SEC=0
+    FW_DRY_RUN=0
+    [[ "${in_rb}" =~ ^[Yy]$ ]] && FW_CONFIRM_ROLLBACK_SEC=90
+
+    if _fw_build_and_apply_nftables; then
+        fw_verify_summary
+    fi
+}
+
+fw_reset_menu() {
+    if ! is_root; then
+        log_err "该功能需要 root 权限运行，请使用 sudo 或切换到 root 用户。"
+        return 1
+    fi
+    printf '\n%b>>> 防火墙开关 / 还原配置 / 迁移%b\n' "${C_BOLD}${C_YELLOW}" "$C_RESET"
+    printf '  1. 关闭并清空 nftables 防火墙（放行所有端口，保留白名单配置、ZRAM、BBR 和 SSH 端口）\n'
+    printf '  2. 彻底还原防火墙 + ZRAM + BBR 配置并删除白名单状态文件（SSH 端口保持不变以防断连）\n'
+    printf '  3. 重新启用 nftables 防火墙（从 /etc/nftables.conf 启动）\n'
+    printf '  4. 卸载 mybox 全部快捷命令（删除 mb / fw / vps-init，保留防火墙与系统配置）\n'
+    printf '  5. 无缝迁移 / 修复旧版 vps-init / fw 快捷命令到 mybox\n'
+    printf '  0. 返回\n\n'
+
+    local ch="" confirm=""
+    _fw_tty_read ch "请选择 [0-5]: " || return 0
+    case "${ch}" in
+        0|"") return 0 ;;
+        3)
+            if [[ -f /etc/nftables.conf ]]; then
+                nft -c -f /etc/nftables.conf || return 1
+                if has_cmd systemctl; then
+                    systemctl enable --now nftables && systemctl reload nftables 2>/dev/null || true
+                else
+                    nft -f /etc/nftables.conf
+                fi
+                log_ok "nftables 防火墙已重新启用。"
+            else
+                log_err "未找到 /etc/nftables.conf，请先在菜单中配置白名单。"
+            fi
+            return 0
+            ;;
+        4)
+            _fw_tty_read confirm "确认卸载 mybox 快捷命令 (mb / fw / vps-init)? [y/N]: " || return 0
+            [[ "${confirm}" =~ ^[Yy]$ ]] && uninstall_shortcut || log_warn "已取消。"
+            return 0
+            ;;
+        5)
+            fw_migrate_legacy
+            return 0
+            ;;
+        1|2) ;;
+        *) log_warn "无效选项。"; return 0 ;;
+    esac
+
+    _fw_tty_read confirm "确认执行选项 ${ch}? [y/N]: " || return 0
+    if [[ ! "${confirm}" =~ ^[Yy]$ ]]; then
+        log_warn "已取消操作。"
+        return 0
+    fi
+
+    log_info "正在停止并禁用 nftables，清空防火墙规则..."
+    has_cmd systemctl && { systemctl stop nftables 2>/dev/null || true; systemctl disable nftables 2>/dev/null || true; }
+    has_cmd nft && nft flush ruleset 2>/dev/null || true
+    cat <<'EOF' > /etc/nftables.conf
+#!/usr/sbin/nft -f
+
+flush ruleset
+
+table inet filter {
+    chain input {
+        type filter hook input priority filter;
+    }
+    chain forward {
+        type filter hook forward priority filter;
+    }
+    chain output {
+        type filter hook output priority filter;
+    }
+}
+EOF
+    log_ok "nftables 已关闭并还原为空白默认配置。"
+
+    if [[ "${ch}" -eq 2 ]]; then
+        sys_zram_configure off || true
+        net_bbr_disable || true
+        rm -f "${FW_STATE_FILE}" "${FW_NOTES_FILE}" "${FW_PORTS_FILE}" /tmp/nftables.conf.bak.vps-init
+        log_ok "防火墙、ZRAM、BBR 与白名单状态文件已彻底还原（SSH 端口保持不变）。"
+    fi
+}
+
+fw_menu() {
+    local standalone="${1:-}"
+    while true; do
+        [[ -t 1 ]] && clear 2>/dev/null || true
+        _fw_show_dashboard
+        print_line "-" 60
+        printf '  %b1.%b  一键全新 VPS 初始化（改 SSH 端口 + ZRAM + BBR/FQ + 隐身防火墙）\n' "$C_GREEN" "$C_RESET"
+        printf '  %b2.%b  追加固定白名单 IP（保留原有，可指定放行端口与备注）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b3.%b  删除固定白名单 IP（支持单个或批量，如 4,5,6 / 4-6）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b4.%b  修改白名单 IP 的放行端口（支持批量与 +追加/-移除/覆盖/all）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b5.%b  修改 / 添加白名单 IP 备注（支持单个或批量，如 4,5 / 4-6 / all）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b6.%b  覆盖重设全部固定白名单 IP（自动保留现有 ASN 与当前 SSH）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b7.%b  设置 / 刷新 ASN 白名单（从 RIPEstat 拉取最新 BGP 前缀）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b8.%b  清空 ASN 白名单（仅保留固定 IP）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b9.%b  一键清理第三方脚本脏表并重载防火墙（如 sing-box 残留）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b10.%b 查看当前完整 nftables 规则与计数\n' "$C_CYAN" "$C_RESET"
+        printf '  %b11.%b 系统全量状态验收（服务 / BBR / ZRAM / 端口 / nftables）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b12.%b 防火墙开关 / 还原配置 / 旧版迁移\n' "$C_YELLOW" "$C_RESET"
+        print_line "-" 60
+        if [[ "$standalone" == "standalone" ]]; then
+            printf '  %bm.%b  进入 mybox 完整主菜单（系统 / 网络 / Docker / 反代 / 更新）\n' "$C_CYAN" "$C_RESET"
+            printf '  %b0.%b  退出\n' "$C_RED" "$C_RESET"
+        else
+            printf '  %b0.%b  返回主菜单\n' "$C_CYAN" "$C_RESET"
+        fi
+        print_line "-" 60
+
+        local ch=""
+        _fw_tty_read ch "请输入操作编号 [0-12]: " || return 0
+        ch=$(_sys_trim "$ch")
+
+        case "${ch}" in
+            1)
+                fw_quick_init
+                press_enter
+                ;;
+            2)
+                if ! is_root; then log_err "需要 root 权限运行。"; press_enter; continue; fi
+                local add_ips="" add_ports="" add_note=""
+                _fw_tty_read add_ips "输入要追加的 IP / CIDR（多个用逗号或空格分隔）: " || continue
+                add_ips="$(_fw_normalize_csv "${add_ips}")"
+                [[ -z "${add_ips}" ]] && { log_warn "未输入内容，已取消。"; continue; }
+                _fw_tty_read add_ports "输入允许访问的端口（如 35222 / 23666,35222 / tcp:35222,udp:443）[默认 all 全端口]: " || continue
+                add_ports="$(_fw_normalize_csv "${add_ports:-all}" | tr '[:upper:]' '[:lower:]')"
+                if ! _fw_validate_port_spec "${add_ports}"; then
+                    log_err "端口格式无效: ${add_ports}（示例: all、35222、23666,35222、tcp:35222,udp:443）"
+                    press_enter
+                    continue
+                fi
+                _fw_tty_read add_note "输入备注（直接回车跳过，多个 IP 将共用该备注）: " || continue
+                local new_arr=() cur_ip cur_ssh_port nip
+                cur_ip="$(_fw_current_ssh_ip)"
+                cur_ssh_port="$(sshd -T 2>/dev/null | awk '/^port /{p=$2} END{print (p?p:"22")}')"
+                IFS=',' read -ra new_arr <<<"${add_ips}"
+                local abort_add=0
+                for nip in "${new_arr[@]}"; do
+                    if [[ -n "${cur_ip}" && "${nip}" == "${cur_ip}" ]]; then
+                        if ! _fw_port_spec_allows_tcp "${add_ports}" "${cur_ssh_port}"; then
+                            log_err "拒绝操作：${nip} 是你当前 SSH 来源 IP，端口范围 (${add_ports}) 未包含当前 SSH 端口 ${cur_ssh_port}！"
+                            abort_add=1
+                            break
+                        fi
+                    fi
+                done
+                if (( abort_add )); then press_enter; continue; fi
+                local ports_bak="" notes_bak=""
+                [[ -f "${FW_PORTS_FILE}" ]] && { ports_bak="$(mktemp /tmp/vps-ports-bak.XXXXXX)"; cp -p "${FW_PORTS_FILE}" "${ports_bak}"; }
+                [[ -f "${FW_NOTES_FILE}" ]] && { notes_bak="$(mktemp /tmp/vps-notes-bak.XXXXXX)"; cp -p "${FW_NOTES_FILE}" "${notes_bak}"; }
+                for nip in "${new_arr[@]}"; do
+                    if [[ ",${FW_ALLOW_IPS}," == *",${nip},"* ]]; then
+                        local existing_p merged_p
+                        existing_p="$(_fw_get_ip_ports "${nip}")"
+                        merged_p="$(_fw_merge_port_spec "${existing_p}" "+${add_ports}" 2>/dev/null || echo "${add_ports}")"
+                        _fw_set_ip_ports "${nip}" "${merged_p}"
+                    else
+                        _fw_set_ip_ports "${nip}" "${add_ports}"
+                    fi
+                    [[ -n "${add_note}" ]] && _fw_set_ip_note "${nip}" "${add_note}"
+                done
+                FW_ALLOW_IPS="$(_fw_normalize_csv "${FW_ALLOW_IPS:+${FW_ALLOW_IPS},}${add_ips}")"
+                FW_CONFIRM_ROLLBACK_SEC=0
+                FW_DRY_RUN=0
+                if ! _fw_build_and_apply_nftables; then
+                    [[ -n "${ports_bak}" && -f "${ports_bak}" ]] && mv -f "${ports_bak}" "${FW_PORTS_FILE}" || true
+                    [[ -n "${notes_bak}" && -f "${notes_bak}" ]] && mv -f "${notes_bak}" "${FW_NOTES_FILE}" || true
+                else
+                    rm -f "${ports_bak:-}" "${notes_bak:-}" 2>/dev/null || true
+                fi
+                press_enter
+                ;;
+            3)
+                if ! is_root; then log_err "需要 root 权限运行。"; press_enter; continue; fi
+                if [[ -z "${FW_ALLOW_IPS}" ]]; then
+                    log_warn "当前没有固定白名单 IP。"
+                    press_enter
+                    continue
+                fi
+                local ip_arr=() targets=() del_in=""
+                IFS=',' read -ra ip_arr <<<"${FW_ALLOW_IPS}"
+                _fw_tty_read del_in "输入要删除的编号或 IP（支持批量如 4,5,6 或 4-6，回车取消）: " || continue
+                [[ -z "${del_in}" ]] && { log_warn "已取消。"; continue; }
+                mapfile -t targets < <(_fw_resolve_ip_selection "${del_in}" "${ip_arr[@]}")
+                if (( ${#targets[@]} == 0 )); then
+                    log_warn "未匹配到任何有效条目。"
+                    press_enter
+                    continue
+                fi
+                local cur_ip to_delete=() t
+                cur_ip="$(_fw_current_ssh_ip)"
+                for t in "${targets[@]}"; do
+                    if [[ -n "${cur_ip}" && "${t}" == "${cur_ip}" ]]; then
+                        log_warn "已自动跳过当前 SSH 来源 IP (${cur_ip})，防止断连锁死！"
+                    else
+                        to_delete+=("${t}")
+                    fi
+                done
+                if (( ${#to_delete[@]} == 0 )); then
+                    log_warn "没有可删除的条目。"
+                    press_enter
+                    continue
+                fi
+                local kept=() item is_del
+                for item in "${ip_arr[@]}"; do
+                    is_del=0
+                    for t in "${to_delete[@]}"; do
+                        [[ "${item}" == "${t}" ]] && { is_del=1; break; }
+                    done
+                    (( is_del == 0 )) && kept+=("${item}")
+                done
+                if (( ${#kept[@]} == 0 )); then
+                    log_warn "至少需要保留 1 个白名单 IP，已取消删除。"
+                    press_enter
+                    continue
+                fi
+                FW_ALLOW_IPS="$(IFS=','; echo "${kept[*]}")"
+                FW_CONFIRM_ROLLBACK_SEC=0
+                FW_DRY_RUN=0
+                if _fw_build_and_apply_nftables; then
+                    for t in "${to_delete[@]}"; do
+                        _fw_del_ip_note "${t}"
+                        _fw_del_ip_ports "${t}"
+                    done
+                    log_ok "已删除 ${#to_delete[@]} 条白名单 IP: ${to_delete[*]}"
+                fi
+                press_enter
+                ;;
+            4)
+                if ! is_root; then log_err "需要 root 权限运行。"; press_enter; continue; fi
+                if [[ -z "${FW_ALLOW_IPS}" ]]; then
+                    log_warn "当前没有固定白名单 IP。"
+                    press_enter
+                    continue
+                fi
+                local ip_arr=() targets=() sel="" new_ports=""
+                IFS=',' read -ra ip_arr <<<"${FW_ALLOW_IPS}"
+                _fw_tty_read sel "输入要改端口的编号或 IP（支持批量如 4,5,6 / 4-6 / all，回车取消）: " || continue
+                [[ -z "${sel}" ]] && { log_warn "已取消。"; continue; }
+                mapfile -t targets < <(_fw_resolve_ip_selection "${sel}" "${ip_arr[@]}")
+                if (( ${#targets[@]} == 0 )); then
+                    log_warn "未匹配到任何有效条目。"
+                    press_enter
+                    continue
+                fi
+                printf '  已选中 %b%d%b 条: %b%s%b\n' "$C_BOLD" "${#targets[@]}" "$C_RESET" "$C_CYAN" "${targets[*]}" "$C_RESET"
+                printf '  %b格式: +41253 追加保留原端口 | -35222 移除端口 | 35222,41253 覆盖 | all 全端口%b\n' "$C_GRAY" "$C_RESET"
+                _fw_tty_read new_ports "输入端口操作（回车取消）: " || continue
+                [[ -z "${new_ports}" ]] && { log_warn "已取消。"; continue; }
+                local prefix="" raw_check="${new_ports}"
+                if [[ "${new_ports}" == +* || "${new_ports}" == -* ]]; then
+                    prefix="${new_ports:0:1}"
+                    raw_check="${new_ports:1}"
+                fi
+                raw_check="$(_fw_normalize_csv "${raw_check}" | tr '[:upper:]' '[:lower:]')"
+                if [[ -z "${raw_check}" ]] || ! _fw_validate_port_spec "${raw_check}"; then
+                    log_err "端口格式无效: ${new_ports}"
+                    press_enter
+                    continue
+                fi
+                local expr="${prefix}${raw_check}"
+                local cur_ip cur_ssh_port applied=() t cur_p merged_p mrc ports_bak=""
+                cur_ip="$(_fw_current_ssh_ip)"
+                cur_ssh_port="$(sshd -T 2>/dev/null | awk '/^port /{p=$2} END{print (p?p:"22")}')"
+                [[ -f "${FW_PORTS_FILE}" ]] && { ports_bak="$(mktemp /tmp/vps-ports-bak.XXXXXX)"; cp -p "${FW_PORTS_FILE}" "${ports_bak}"; }
+                for t in "${targets[@]}"; do
+                    cur_p="$(_fw_get_ip_ports "${t}")"
+                    mrc=0
+                    merged_p="$(_fw_merge_port_spec "${cur_p}" "${expr}")" || mrc=$?
+                    if [[ "${mrc}" -eq 3 ]]; then
+                        log_warn "已跳过 ${t}：当前为 [全端口]，不支持直接 -移除单个端口（请直接输入要保留的端口列表）。"
+                        continue
+                    elif [[ "${mrc}" -eq 4 ]]; then
+                        log_warn "已跳过 ${t}：移除后剩余端口为空（如需删除该 IP 请选 3）。"
+                        continue
+                    elif [[ "${mrc}" -ne 0 ]]; then
+                        log_err "端口解析失败: ${new_ports}"
+                        continue
+                    fi
+                    if [[ -n "${cur_ip}" && "${t}" == "${cur_ip}" ]] && ! _fw_port_spec_allows_tcp "${merged_p}" "${cur_ssh_port}"; then
+                        log_warn "已自动跳过当前 SSH 来源 IP (${t})：变更后端口 (${merged_p}) 未包含当前 SSH 端口 ${cur_ssh_port}！"
+                        continue
+                    fi
+                    _fw_set_ip_ports "${t}" "${merged_p}"
+                    applied+=("${t}(${merged_p})")
+                done
+                if (( ${#applied[@]} == 0 )); then
+                    rm -f "${ports_bak:-}" 2>/dev/null || true
+                    log_warn "未修改任何条目。"
+                    press_enter
+                    continue
+                fi
+                FW_CONFIRM_ROLLBACK_SEC=0
+                FW_DRY_RUN=0
+                if _fw_build_and_apply_nftables; then
+                    rm -f "${ports_bak:-}" 2>/dev/null || true
+                    log_ok "已批量更新 ${#applied[@]} 条 IP 端口: ${applied[*]}"
+                elif [[ -n "${ports_bak}" && -f "${ports_bak}" ]]; then
+                    mv -f "${ports_bak}" "${FW_PORTS_FILE}"
+                fi
+                press_enter
+                ;;
+            5)
+                if ! is_root; then log_err "需要 root 权限运行。"; press_enter; continue; fi
+                if [[ -z "${FW_ALLOW_IPS}" ]]; then
+                    log_warn "当前没有固定白名单 IP。"
+                    press_enter
+                    continue
+                fi
+                local ip_arr=() targets=() sel="" new_note="" t
+                IFS=',' read -ra ip_arr <<<"${FW_ALLOW_IPS}"
+                _fw_tty_read sel "输入要备注的编号或 IP（支持批量如 4,5 / 4-6 / all，回车取消）: " || continue
+                [[ -z "${sel}" ]] && { log_warn "已取消。"; continue; }
+                mapfile -t targets < <(_fw_resolve_ip_selection "${sel}" "${ip_arr[@]}")
+                if (( ${#targets[@]} == 0 )); then
+                    log_warn "未匹配到任何有效条目。"
+                    press_enter
+                    continue
+                fi
+                printf '  已选中 %b%d%b 条: %b%s%b\n' "$C_BOLD" "${#targets[@]}" "$C_RESET" "$C_CYAN" "${targets[*]}" "$C_RESET"
+                _fw_tty_read new_note "输入统一新备注（输入 - 或直接回车将清空这些条目的备注）: " || continue
+                if [[ "${new_note}" == "-" || -z "${new_note}" ]]; then
+                    for t in "${targets[@]}"; do
+                        _fw_del_ip_note "${t}"
+                    done
+                    log_ok "已清空 ${#targets[@]} 条 IP 的备注。"
+                else
+                    for t in "${targets[@]}"; do
+                        _fw_set_ip_note "${t}" "${new_note}"
+                    done
+                    log_ok "已批量更新 ${#targets[@]} 条 IP 备注为: ${new_note}"
+                fi
+                press_enter
+                ;;
+            6)
+                if ! is_root; then log_err "需要 root 权限运行。"; press_enter; continue; fi
+                local cur_ip def_ips new_ips=""
+                cur_ip="$(_fw_current_ssh_ip)"
+                def_ips="${FW_ALLOW_IPS:-${cur_ip}}"
+                _fw_tty_read new_ips "输入完整的新固定白名单 IP（覆盖原有，逗号分隔）[当前: ${def_ips}]: " || continue
+                new_ips="$(_fw_normalize_csv "${new_ips}")"
+                [[ -z "${new_ips}" ]] && { log_warn "未修改。"; continue; }
+                FW_ALLOW_IPS="${new_ips}"
+                FW_CONFIRM_ROLLBACK_SEC=0
+                FW_DRY_RUN=0
+                _fw_build_and_apply_nftables
+                press_enter
+                ;;
+            7)
+                if ! is_root; then log_err "需要 root 权限运行。"; press_enter; continue; fi
+                local new_asns="" new_ports=""
+                _fw_tty_read new_asns "输入 ASN 列表（逗号分隔，如 AS134972,AS41378）[当前: ${FW_ALLOW_ASNS:-无}]: " || continue
+                new_asns="$(_fw_normalize_csv "${new_asns:-${FW_ALLOW_ASNS}}")"
+                [[ -z "${new_asns}" ]] && { log_warn "ASN 为空，已取消。"; continue; }
+                printf '  %b格式: +41253 追加保留原端口 | -35222 移除端口 | 35222,41253 覆盖 | all 全端口%b\n' "$C_GRAY" "$C_RESET"
+                _fw_tty_read new_ports "输入这些 ASN 允许访问的端口 [当前: ${FW_ASN_PORTS}]: " || continue
+                new_ports="${new_ports:-${FW_ASN_PORTS}}"
+                local asn_pfx="" asn_chk="${new_ports}"
+                if [[ "${new_ports}" == +* || "${new_ports}" == -* ]]; then
+                    asn_pfx="${new_ports:0:1}"
+                    asn_chk="${new_ports:1}"
+                fi
+                asn_chk="$(_fw_normalize_csv "${asn_chk}" | tr '[:upper:]' '[:lower:]')"
+                if [[ -z "${asn_chk}" ]] || ! _fw_validate_port_spec "${asn_chk}"; then
+                    log_err "端口格式无效: ${new_ports}"
+                    press_enter
+                    continue
+                fi
+                local merged_asn_p="" mrc=0
+                merged_asn_p="$(_fw_merge_port_spec "${FW_ASN_PORTS}" "${asn_pfx}${asn_chk}")" || mrc=$?
+                if [[ "${mrc}" -ne 0 ]]; then
+                    log_err "端口变更无效（请检查当前是否为 all 或移除后为空）。"
+                    press_enter
+                    continue
+                fi
+                FW_ALLOW_ASNS="${new_asns}"
+                FW_ASN_PORTS="${merged_asn_p}"
+                FW_CONFIRM_ROLLBACK_SEC=0
+                FW_DRY_RUN=0
+                _fw_build_and_apply_nftables
+                press_enter
+                ;;
+            8)
+                if ! is_root; then log_err "需要 root 权限运行。"; press_enter; continue; fi
+                FW_ALLOW_ASNS=""
+                FW_ASN_PORTS="all"
+                FW_CONFIRM_ROLLBACK_SEC=0
+                FW_DRY_RUN=0
+                _fw_build_and_apply_nftables
+                press_enter
+                ;;
+            9)
+                if ! is_root; then log_err "需要 root 权限运行。"; press_enter; continue; fi
+                if [[ -f /etc/nftables.conf ]]; then
+                    if nft -c -f /etc/nftables.conf; then
+                        if has_cmd systemctl; then
+                            systemctl reload nftables || systemctl restart nftables || true
+                        else
+                            nft -f /etc/nftables.conf
+                        fi
+                        _fw_clean_legacy_iptables
+                        log_ok "已重载 /etc/nftables.conf 并清除外部脏表。"
+                        nft list tables
+                    else
+                        log_err "/etc/nftables.conf 语法校验失败。"
+                    fi
+                else
+                    log_err "未找到 /etc/nftables.conf，请先设置白名单。"
+                fi
+                press_enter
+                ;;
+            10)
+                if has_cmd nft; then
+                    nft list tables 2>/dev/null || true
+                    printf '\n'
+                    nft list ruleset 2>/dev/null || log_err "读取 nftables 规则失败（可能需要 root 权限）。"
+                else
+                    log_err "nftables 未安装。"
+                fi
+                press_enter
+                ;;
+            11)
+                fw_verify_summary
+                press_enter
+                ;;
+            12)
+                fw_reset_menu
+                press_enter
+                ;;
+            m|M)
+                if [[ "$standalone" == "standalone" ]]; then
+                    main_menu
+                    return 0
+                fi
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            "")
+                continue
+                ;;
+            *)
+                log_warn "无效选项: ${ch}"
+                sleep 1
+                ;;
+        esac
+    done
+}
+
+fw_cli_usage() {
+    cat <<EOF
+隐身防火墙与一键初始化（兼容原 vps-init.sh / fw 命令）
+
+交互式面板:
+  fw                       直接进入防火墙与隐身加固面板
+  mb fw                    同上（也可在 mb 主菜单选 4）
+
+常用子命令:
+  mb fw status             查看防火墙与白名单状态面板
+  mb fw init               一键全新 VPS 初始化向导
+  mb fw verify             系统全量状态验收
+  mb fw rules              查看当前完整 nftables 规则与计数
+  mb fw clean-dirty        重载 /etc/nftables.conf 并清理外部脚本脏表
+  mb fw migrate            将旧版 vps-init / fw 无缝迁移到 mybox
+  mb fw reset              防火墙开关与还原配置菜单
+
+兼容原 vps-init.sh 无交互命令行参数:
+  --allow-ip LIST          固定白名单 IP/CIDR（逗号分隔）
+  --allow-asn LIST         ASN 白名单（逗号分隔，如 AS134972,AS41378）
+  --asn-ports SPEC         ASN 放行端口（如 35222 / 23666,35222 / all）
+  --no-auto-current-ip     不自动附带当前 SSH 来源 IP
+  --only-firewall          仅配置/重载防火墙（跳过 BBR/ZRAM/SSH）
+  --keep-legacy-iptables   不清理旧 iptables 规则文件与 cron
+  --ssh-port PORT          修改 SSH 端口
+  --zram SIZE / --no-zram  设置 ZRAM 大小（默认 1G）或跳过
+  --bbr / --no-bbr         开启或跳过 BBR + FQ
+  --confirm-rollback SEC   防火墙变更后等待 SEC 秒确认，超时自动回滚
+  --dry-run                仅生成并校验 nftables 语法，不实际应用
+  -h, --help               显示本帮助
+EOF
+}
+
+fw_cli_legacy() {
+    if ! is_root; then
+        log_err "请使用 root 权限运行。"
+        return 1
+    fi
+    local cli_ssh_port="" cli_zram_size="1G" cli_enable_zram=1 cli_enable_bbr=1 cli_only_fw=0
+    FW_ALLOW_IPS=""
+    FW_ALLOW_ASNS=""
+    FW_ASN_PORTS="all"
+    FW_AUTO_ADD_CURRENT_IP=1
+    FW_CLEAN_LEGACY_IPTABLES=1
+    FW_CONFIRM_ROLLBACK_SEC=0
+    FW_DRY_RUN=0
+
+    while (( $# > 0 )); do
+        case "$1" in
+            --allow-ip)             FW_ALLOW_IPS="${2:-}"; shift 2 ;;
+            --allow-asn)            FW_ALLOW_ASNS="${2:-}"; shift 2 ;;
+            --asn-ports)            FW_ASN_PORTS="${2:-all}"; shift 2 ;;
+            --no-auto-current-ip)   FW_AUTO_ADD_CURRENT_IP=0; shift ;;
+            --only-firewall)        cli_only_fw=1; shift ;;
+            --keep-legacy-iptables) FW_CLEAN_LEGACY_IPTABLES=0; shift ;;
+            --confirm-rollback)     FW_CONFIRM_ROLLBACK_SEC="${2:-60}"; shift 2 ;;
+            --ssh-port)             cli_ssh_port="${2:-}"; shift 2 ;;
+            --zram)                 cli_zram_size="${2:-1G}"; cli_enable_zram=1; shift 2 ;;
+            --no-zram)              cli_enable_zram=0; shift ;;
+            --bbr)                  cli_enable_bbr=1; shift ;;
+            --no-bbr)               cli_enable_bbr=0; shift ;;
+            --dry-run)              FW_DRY_RUN=1; shift ;;
+            -h|--help)              fw_cli_usage; return 0 ;;
+            *)                      log_err "未知参数: $1"; fw_cli_usage; return 1 ;;
+        esac
+    done
+
+    if (( cli_only_fw == 0 )); then
+        if (( cli_enable_bbr == 1 )); then
+            if (( FW_DRY_RUN == 1 )); then net_bbr_enable --dry-run; else net_bbr_enable; fi
+        fi
+        if (( cli_enable_zram == 1 )); then
+            if (( FW_DRY_RUN == 1 )); then sys_zram_configure "${cli_zram_size}" --dry-run; else sys_zram_configure "${cli_zram_size}"; fi
+        fi
+        if [[ -n "${cli_ssh_port}" ]]; then
+            if (( FW_DRY_RUN == 1 )); then sys_change_ssh_port "${cli_ssh_port}" --dry-run; else sys_change_ssh_port "${cli_ssh_port}"; fi
+        fi
+    fi
+
+    _fw_build_and_apply_nftables || return 1
+    if (( FW_DRY_RUN == 0 )); then
+        fw_verify_summary
+    fi
+    log_ok "全部完成！"
+}
+
+# ============================================================================
 # 快捷命令安装 / 自更新 / 卸载
 # ============================================================================
 
 shortcut_status() {
+    local tags=()
     if [[ -x "$INSTALL_BIN" ]]; then
-        printf '%b已安装%b (%s)' "$C_GREEN" "$C_RESET" "$SHORT_CMD"
+        tags+=("$SHORT_CMD")
     elif has_cmd "$SHORT_CMD"; then
-        printf '%b已存在%b (%s)' "$C_GREEN" "$C_RESET" "$(command -v "$SHORT_CMD")"
+        tags+=("$SHORT_CMD")
+    fi
+    if [[ -L "$FW_SHORTCUT_BIN" ]] && [[ "$(readlink -f "$FW_SHORTCUT_BIN" 2>/dev/null || true)" == "$(readlink -f "$INSTALL_BIN" 2>/dev/null || echo "$INSTALL_BIN")" ]]; then
+        tags+=("fw")
+    fi
+    if (( ${#tags[@]} > 0 )); then
+        printf '%b已安装%b (%s)' "$C_GREEN" "$C_RESET" "$(IFS='/'; echo "${tags[*]}")"
     else
         printf '%b未安装%b' "$C_YELLOW" "$C_RESET"
     fi
@@ -3996,7 +5742,7 @@ _notify_path_hint() {
     local bin_dir="${INSTALL_BIN%/*}"
     case ":${PATH}:" in
         *":${bin_dir}:"*)
-            log_info "现在可以在任意目录输入 ${C_YELLOW}${SHORT_CMD}${C_RESET} 启动菜单，或 ${C_YELLOW}${SHORT_CMD} info${C_RESET} 查看系统信息。"
+            log_info "现在可以在任意目录输入 ${C_YELLOW}${SHORT_CMD}${C_RESET} 启动主菜单，或 ${C_YELLOW}fw${C_RESET} 直接进入隐身防火墙面板。"
             ;;
         *)
             log_warn "目录 ${bin_dir} 当前不在 PATH 中。"
@@ -4006,8 +5752,30 @@ _notify_path_hint() {
     esac
 }
 
+_resolve_fetch_url() {
+    local url="$1" fetch_url="$url" latest_sha=""
+    if [[ "$url" == "$DEFAULT_SCRIPT_URL" ]] && has_cmd curl; then
+        latest_sha="$(curl -fsSL --connect-timeout 8 --max-time 12 \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${SCRIPT_REPO}/commits/${SCRIPT_BRANCH}" 2>/dev/null \
+            | awk -F'"' '/"sha"/{print $4; exit}' || true)"
+        if [[ "$latest_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'https://raw.githubusercontent.com/%s/%s/mybox.sh' "$SCRIPT_REPO" "$latest_sha"
+            return 0
+        fi
+    fi
+    if [[ "$url" == *raw.githubusercontent.com* ]]; then
+        if [[ "$url" == *\?* ]]; then
+            fetch_url="${url}&t=$(date +%s)"
+        else
+            fetch_url="${url}?t=$(date +%s)"
+        fi
+    fi
+    printf '%s' "$fetch_url"
+}
+
 _install_from_url() {
-    local url="$1" bin_dir="${INSTALL_BIN%/*}" tmp=""
+    local url="$1" bin_dir="${INSTALL_BIN%/*}" tmp="" fetch_url=""
     mkdir -p "$bin_dir" || {
         log_err "创建安装目录失败，请检查权限: ${bin_dir}"
         return 1
@@ -4016,12 +5784,14 @@ _install_from_url() {
         log_err "创建临时文件失败: ${bin_dir}"
         return 1
     }
-    log_info "正在下载: ${url}"
-    if ! download_file "$url" "$tmp"; then
+    fetch_url="$(_resolve_fetch_url "$url")"
+    log_info "正在下载: ${fetch_url}"
+    if ! download_file "$fetch_url" "$tmp"; then
         rm -f "$tmp"
         log_err "下载失败，请检查网络或 URL 是否正确。"
         return 1
     fi
+    sed -i 's/\r$//' "$tmp" 2>/dev/null || true
     if ! head -n1 "$tmp" | grep -q '^#!.*bash'; then
         rm -f "$tmp"
         log_err "下载内容看起来不是有效的 Bash 脚本（可能返回了 404/HTML 页面）。"
@@ -4038,6 +5808,7 @@ _install_from_url() {
         return 1
     }
     log_ok "已安装/更新快捷命令: ${INSTALL_BIN}"
+    _sync_fw_shortcuts
     _notify_path_hint
 }
 
@@ -4064,6 +5835,7 @@ install_shortcut() {
 
     if [[ "$src" -ef "$INSTALL_BIN" ]]; then
         log_ok "当前已从快捷命令路径运行: ${INSTALL_BIN}"
+        _sync_fw_shortcuts
         if [[ -n "$SCRIPT_URL" ]]; then
             log_info "如需在线更新，请执行: ${SHORT_CMD} self-update"
         fi
@@ -4081,6 +5853,7 @@ install_shortcut() {
     fi
 
     log_ok "快捷命令已安装: ${INSTALL_BIN}（单文件，无需 lib 目录）"
+    _sync_fw_shortcuts
     _notify_path_hint
 }
 
@@ -4108,20 +5881,13 @@ self_update() {
     fi
 
     if (( dry_run )); then
-        printf '  %b[DRY-RUN]%b 下载 %s -> 校验 shebang 与 bash -n -> 对比 TOOL_VERSION -> 原子替换 %s\n' "$C_YELLOW" "$C_RESET" "$url" "$INSTALL_BIN"
+        printf '  %b[DRY-RUN]%b 查询最新 commit SHA 绕过 CDN 缓存 -> 下载校验 -> 原子替换 %s 并同步 fw/vps-init 软链\n' "$C_YELLOW" "$C_RESET" "$INSTALL_BIN"
         log_ok "演练完成（未执行更新）。"
         return 0
     fi
 
-    local bin_dir="${INSTALL_BIN%/*}" tmp="" remote_ver="" fetch_url="$url" src="${BASH_SOURCE[0]:-}" ans=""
-    # 为 raw.githubusercontent.com 附加时间戳参数，绕过 Fastly CDN 旧缓存
-    if [[ "$url" == *raw.githubusercontent.com* ]]; then
-        if [[ "$url" == *\?* ]]; then
-            fetch_url="${url}&t=$(date +%s)"
-        else
-            fetch_url="${url}?t=$(date +%s)"
-        fi
-    fi
+    local bin_dir="${INSTALL_BIN%/*}" tmp="" remote_ver="" fetch_url="" src="${BASH_SOURCE[0]:-}" ans=""
+    fetch_url="$(_resolve_fetch_url "$url")"
 
     tmp=$(mktemp /tmp/mybox-update.XXXXXX) || { log_err "创建临时文件失败。"; return 1; }
 
@@ -4131,6 +5897,7 @@ self_update() {
         log_err "下载失败，请检查网络连接或 GitHub 地址是否可访问。"
         return 1
     fi
+    sed -i 's/\r$//' "$tmp" 2>/dev/null || true
 
     if ! head -n1 "$tmp" | grep -q '^#!.*bash'; then
         rm -f "$tmp"
@@ -4147,18 +5914,26 @@ self_update() {
     remote_ver=$(awk -F'"' '/^TOOL_VERSION="/{print $2; exit}' "$tmp")
     print_kv "远端版本:" "${remote_ver:+v}${remote_ver:-未知}"
 
-    if [[ -n "$remote_ver" && "$remote_ver" == "$TOOL_VERSION" ]] && (( ! force )); then
+    local same_hash=0
+    if [[ -f "$INSTALL_BIN" ]] && has_cmd sha256sum; then
+        if [[ "$(sha256sum "$INSTALL_BIN" | awk '{print $1}')" == "$(sha256sum "$tmp" | awk '{print $1}')" ]]; then
+            same_hash=1
+        fi
+    fi
+
+    if [[ -n "$remote_ver" && "$remote_ver" == "$TOOL_VERSION" ]] && (( same_hash && ! force )); then
+        rm -f "$tmp"
+        _sync_fw_shortcuts
+        log_ok "当前已是最新版本 v${TOOL_VERSION}，无需更新。"
+        return 0
+    elif [[ -n "$remote_ver" && "$remote_ver" == "$TOOL_VERSION" ]] && (( ! force )); then
         if [[ -t 0 ]]; then
-            read -r -p "当前已是最新版本 v${TOOL_VERSION}，是否仍强制覆盖更新？(y/N): " ans || { rm -f "$tmp"; return 0; }
-            if [[ ! "$ans" =~ ^[yY]$ ]]; then
+            read -r -p "版本号同为 v${TOOL_VERSION}（文件内容有变更），是否覆盖更新？(Y/n): " ans || { rm -f "$tmp"; return 0; }
+            if [[ "$ans" =~ ^[nN]$ ]]; then
                 rm -f "$tmp"
                 log_info "已保持当前版本。"
                 return 0
             fi
-        else
-            rm -f "$tmp"
-            log_ok "当前已是最新版本 v${TOOL_VERSION}。"
-            return 0
         fi
     elif [[ -n "$remote_ver" && "$remote_ver" != "$TOOL_VERSION" ]] && (( ! force )); then
         local highest=""
@@ -4189,12 +5964,24 @@ self_update() {
     fi
 
     log_ok "脚本已更新: v${TOOL_VERSION} -> v${remote_ver:-最新} (${INSTALL_BIN})"
+    _sync_fw_shortcuts
     _notify_path_hint
     return 0
 }
 
 uninstall_shortcut() {
-    local removed=0
+    local removed=0 inst_real=""
+    inst_real="$(readlink -f "$INSTALL_BIN" 2>/dev/null || echo "$INSTALL_BIN")"
+    local link
+    for link in "$FW_SHORTCUT_BIN" "$FW_LEGACY_BIN"; do
+        if [[ -L "$link" ]]; then
+            local target=""
+            target="$(readlink -f "$link" 2>/dev/null || true)"
+            if [[ "$target" == "$inst_real" || "$(readlink "$link" 2>/dev/null || true)" == "$INSTALL_BIN" ]]; then
+                rm -f "$link" && log_ok "已删除快捷软链: ${link}" && removed=1
+            fi
+        fi
+    done
     if [[ -e "$INSTALL_BIN" || -L "$INSTALL_BIN" ]]; then
         rm -f "$INSTALL_BIN" && log_ok "已删除快捷命令: ${INSTALL_BIN}" && removed=1
     fi
@@ -4271,10 +6058,11 @@ ${TOOL_NAME} v${TOOL_VERSION} - 个人 DIY 服务器管理工具箱（单文件�
   ${SHORT_CMD} ssh-port [port]        修改 SSH 连接端口（自动校验与回滚）
   ${SHORT_CMD} hostname [name]        修改主机名
   ${SHORT_CMD} tz [timezone]          修改系统时区
+  ${SHORT_CMD} zram [SIZE|off|status] 开启 / 调整 / 关闭 ZRAM 交换空间（默认 1G）
   ${SHORT_CMD} net [子命令]           2. 网络管理（默认进菜单）
      子命令: status | kernel | bbr-on | bbr-off | del-kernel
              ipv6-on | ipv6-off | dns [google|cloudflare|cisco|unlock]
-             fw-on | fw-off
+             fw-on | fw-off | fw-stealth
   ${SHORT_CMD} web                    3. 网站管理（默认进菜单）
   ${SHORT_CMD} docker [子命令]        Docker 管理（默认进菜单）
      子命令: install | status | ps | img | net | vol | prune
@@ -4283,7 +6071,10 @@ ${TOOL_NAME} v${TOOL_VERSION} - 个人 DIY 服务器管理工具箱（单文件�
      子命令: status | install | add <域名> [IP] <端口> [--http|--cert/--key]
              list | del <域名> | reload | renew [域名|all]
              cert <域名> [--auto|--cert <crt> --key <key>] | uninstall
-  ${SHORT_CMD} install [URL]          安装/更新快捷命令 (${INSTALL_BIN})
+  ${SHORT_CMD} fw [子命令|旧版参数]   4. 防火墙与隐身加固（也可直接运行 fw / vps-init）
+     子命令: menu | status | init | verify | rules | clean-dirty | migrate | reset
+     旧参数: --allow-ip / --allow-asn / --asn-ports / --only-firewall / --dry-run 等
+  ${SHORT_CMD} install [URL]          安装/更新快捷命令 (${INSTALL_BIN}，并同步 fw/vps-init)
   ${SHORT_CMD} self-update [URL]      88. 从 GitHub 检查并更新脚本自身（支持 --force/--dry-run）
   ${SHORT_CMD} uninstall              卸载快捷命令
   ${SHORT_CMD} reboot [--dry-run]     99. 强制重启服务器
@@ -4300,10 +6091,12 @@ ${TOOL_NAME} v${TOOL_VERSION} - 个人 DIY 服务器管理工具箱（单文件�
   ${SHORT_CMD} 改端口                 同 ssh-port
   ${SHORT_CMD} 主机名                 同 hostname
   ${SHORT_CMD} 时区                   同 tz
+  ${SHORT_CMD} 交换                   同 zram
   ${SHORT_CMD} 网络管理 / bbr         同 net
   ${SHORT_CMD} 网站管理               同 web
   ${SHORT_CMD} 容器                   同 docker
   ${SHORT_CMD} 反代                   同 proxy
+  ${SHORT_CMD} 防火墙 / 隐身          同 fw
   ${SHORT_CMD} 强制重启 / 重启        同 reboot
   ${SHORT_CMD} 安装                   同 install
   ${SHORT_CMD} 卸载                   同 uninstall
@@ -4335,8 +6128,9 @@ main_menu() {
         printf '  %b1.%b  系统管理\n' "$C_CYAN" "$C_RESET"
         printf '  %b2.%b  网络管理\n' "$C_CYAN" "$C_RESET"
         printf '  %b3.%b  网站管理\n' "$C_CYAN" "$C_RESET"
+        printf '  %b4.%b  防火墙与隐身加固 %b(nftables / 白名单 / ASN / 一键初始化)%b\n' "$C_CYAN" "$C_RESET" "$C_GRAY" "$C_RESET"
         print_line "-" 52
-        printf '  %b9.%b  安装/更新快捷命令 (%s)\n' "$C_CYAN" "$C_RESET" "$SHORT_CMD"
+        printf '  %b9.%b  安装/更新快捷命令 (%s / fw)\n' "$C_CYAN" "$C_RESET" "$SHORT_CMD"
         printf '  %b88.%b 更新脚本\n' "$C_CYAN" "$C_RESET"
         printf '  %b99.%b %b强制重启服务器%b\n' "$C_RED" "$C_RESET" "$C_YELLOW" "$C_RESET"
         printf '  %b0.%b  退出脚本\n' "$C_CYAN" "$C_RESET"
@@ -4360,6 +6154,9 @@ main_menu() {
             3)
                 web_menu
                 ;;
+            4)
+                fw_menu
+                ;;
             9)
                 install_shortcut
                 press_enter
@@ -4382,14 +6179,69 @@ main_menu() {
                 continue
                 ;;
             *)
-                log_warn "无效选项: ${choice}（请输入 1 / 2 / 3 / 9 / 88 / 99 / 0 后回车）"
+                log_warn "无效选项: ${choice}（请输入 1 / 2 / 3 / 4 / 9 / 88 / 99 / 0 后回车）"
                 sleep 1
                 ;;
         esac
     done
 }
 
+_dispatch_fw_cmd() {
+    if (( $# == 0 )); then
+        fw_menu
+        return $?
+    fi
+    if [[ "$1" == -* ]]; then
+        fw_cli_legacy "$@"
+        return $?
+    fi
+    local fsub="$1"
+    shift || true
+    case "$fsub" in
+        menu|面板)          fw_menu ;;
+        status|状态)        _fw_show_dashboard ;;
+        init|初始化)        fw_quick_init ;;
+        verify|验收)        fw_verify_summary ;;
+        rules|规则)         nft list tables 2>/dev/null || true; printf '\n'; nft list ruleset 2>/dev/null || log_err "读取 nftables 规则失败。" ;;
+        clean-dirty|清脏表)
+            if ! is_root; then log_err "需要 root 权限运行。"; return 1; fi
+            if [[ -f /etc/nftables.conf ]]; then
+                nft -c -f /etc/nftables.conf || return 1
+                if has_cmd systemctl; then systemctl reload nftables || systemctl restart nftables; else nft -f /etc/nftables.conf; fi
+                _fw_clean_legacy_iptables
+                log_ok "已重载 /etc/nftables.conf 并清除外部脏表。"
+                nft list tables
+            else
+                log_err "未找到 /etc/nftables.conf。"
+                return 1
+            fi
+            ;;
+        migrate|迁移)       fw_migrate_legacy ;;
+        reset|还原)         fw_reset_menu ;;
+        mb|main|主菜单)     main_menu ;;
+        update|self-update) self_update "$@" ;;
+        uninstall)          uninstall_shortcut ;;
+        help|-h|--help)     fw_cli_usage ;;
+        *)
+            log_err "未知 fw 子命令: ${fsub}"
+            fw_cli_usage
+            return 1
+            ;;
+    esac
+}
+
 main() {
+    # 兼容通过 fw / vps-init 软链直接启动：无参直达隐身防火墙面板，带 --参数 兼容原 vps-init.sh CLI
+    local invoked_as="${0##*/}"
+    if [[ "$invoked_as" == "fw" || "$invoked_as" == "vps-init" ]]; then
+        if (( $# == 0 )); then
+            fw_menu standalone
+            return $?
+        fi
+        _dispatch_fw_cmd "$@"
+        return $?
+    fi
+
     if (( $# == 0 )); then
         main_menu
         return $?
@@ -4425,6 +6277,9 @@ main() {
         tz|time|timezone|时区)
             sys_change_timezone "$@"
             ;;
+        zram|交换)
+            sys_zram_configure "$@"
+            ;;
         net|bbr|网络管理)
             local sub="${1:-menu}"
             shift || true
@@ -4439,6 +6294,7 @@ main() {
                 ipv6-off)          net_ipv6_disable "$@" ;;
                 fw-on)             net_fw_enable "$@" ;;
                 fw-off)            net_fw_disable "$@" ;;
+                fw-stealth|stealth) fw_menu ;;
                 dns)
                     if (( $# == 0 )); then
                         net_dns_menu
@@ -4452,6 +6308,9 @@ main() {
                     return 1
                     ;;
             esac
+            ;;
+        fw|stealth|firewall|防火墙|隐身)
+            _dispatch_fw_cmd "$@"
             ;;
         web|网站管理)
             web_menu
