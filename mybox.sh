@@ -2,8 +2,8 @@
 # mybox.sh - 个人 DIY 服务器管理工具箱（单文件版）
 # 参照 kejilion.sh 的双模式入口与快捷命令设计，无统计上报，可直接上传 GitHub 一键运行。
 #
-# 一键运行：
-#   bash <(curl -sL https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.sh)
+# 一键运行示例（替换下方 URL 为你的 GitHub Raw 地址）：
+#   bash <(curl -sL https://raw.githubusercontent.com/<user>/<repo>/main/mybox.sh)
 #
 # 常用参数：
 #   mb                      打开交互式菜单
@@ -20,10 +20,9 @@ set -u
 
 TOOL_NAME="mybox"
 SHORT_CMD="mb"
-TOOL_VERSION="0.6.7"
+TOOL_VERSION="0.7.0"
 
-# 上传 GitHub 后填入你的 Raw 文件直链，即可支持 bash <(curl ...) 一键安装和自更新
-# 例如：SCRIPT_URL="https://raw.githubusercontent.com/yourname/mybox/main/mybox.sh"
+# 默认更新源（可通过 MYBOX_URL 环境变量覆盖）
 SCRIPT_URL="${MYBOX_URL:-https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.sh}"
 
 # 默认安装路径：root -> /usr/local/bin/mb，普通用户 -> ~/.local/bin/mb
@@ -4060,14 +4059,85 @@ install_shortcut() {
 }
 
 self_update() {
-    local url="${1:-$SCRIPT_URL}"
+    local url="" force=0 dry_run=0
+    while (( $# > 0 )); do
+        case "$1" in
+            --force|-f)   force=1 ;;
+            --dry-run|-n) dry_run=1 ;;
+            *)            url="$1" ;;
+        esac
+        shift
+    done
+    url="${url:-$SCRIPT_URL}"
+
+    print_section "更新脚本"
+    print_kv "当前版本:" "v${TOOL_VERSION}"
+    print_kv "更新地址:" "$url"
+    print_line "-" 52
+
     if [[ -z "$url" ]]; then
         log_warn "尚未配置 SCRIPT_URL。"
         log_info "用法: ${SHORT_CMD} self-update <你的GitHub_Raw地址>"
-        log_info "或者编辑 ${INSTALL_BIN} / mybox.sh 顶部的 SCRIPT_URL 变量。"
         return 1
     fi
-    _install_from_url "$url"
+
+    if (( dry_run )); then
+        printf '  %b[DRY-RUN]%b 下载 %s -> 校验 shebang 与 bash -n -> 对比 TOOL_VERSION -> 原子替换 %s\n' "$C_YELLOW" "$C_RESET" "$url" "$INSTALL_BIN"
+        log_ok "演练完成（未执行更新）。"
+        return 0
+    fi
+
+    local bin_dir="${INSTALL_BIN%/*}" tmp="" remote_ver="" src="${BASH_SOURCE[0]:-}" ans=""
+    tmp=$(mktemp /tmp/mybox-update.XXXXXX) || { log_err "创建临时文件失败。"; return 1; }
+
+    log_info "正在从远端拉取最新版本..."
+    if ! download_file "$url" "$tmp"; then
+        rm -f "$tmp"
+        log_err "下载失败，请检查网络连接或 GitHub 地址是否可访问。"
+        return 1
+    fi
+
+    if ! head -n1 "$tmp" | grep -q '^#!.*bash'; then
+        rm -f "$tmp"
+        log_err "下载内容不是有效的 Bash 脚本（可能返回了 404/HTML 页面）。"
+        return 1
+    fi
+
+    if ! bash -n "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        log_err "远端脚本未通过语法检查 (bash -n)，已取消更新。"
+        return 1
+    fi
+
+    remote_ver=$(awk -F'"' '/^TOOL_VERSION="/{print $2; exit}' "$tmp")
+    print_kv "远端版本:" "${remote_ver:+v}${remote_ver:-未知}"
+
+    if [[ -n "$remote_ver" && "$remote_ver" == "$TOOL_VERSION" ]] && (( ! force )); then
+        if [[ -t 0 ]]; then
+            read -r -p "当前已是最新版本 v${TOOL_VERSION}，是否仍强制覆盖更新？(y/N): " ans || { rm -f "$tmp"; return 0; }
+            if [[ ! "$ans" =~ ^[yY]$ ]]; then
+                rm -f "$tmp"
+                log_info "已保持当前版本。"
+                return 0
+            fi
+        else
+            rm -f "$tmp"
+            log_ok "当前已是最新版本 v${TOOL_VERSION}。"
+            return 0
+        fi
+    fi
+
+    mkdir -p "$bin_dir" || { rm -f "$tmp"; log_err "创建目录失败: ${bin_dir}"; return 1; }
+    chmod 755 "$tmp" || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$INSTALL_BIN" || { rm -f "$tmp"; log_err "更新写入失败: ${INSTALL_BIN}"; return 1; }
+
+    if [[ -n "$src" && "$src" != /dev/fd/* && "$src" != /proc/self/fd/* && -f "$src" && ! "$src" -ef "$INSTALL_BIN" ]]; then
+        cp -f "$INSTALL_BIN" "$src" && chmod 755 "$src" 2>/dev/null && log_info "已同步更新本地脚本: ${src}" || true
+    fi
+
+    log_ok "脚本已更新: v${TOOL_VERSION} -> v${remote_ver:-最新} (${INSTALL_BIN})"
+    _notify_path_hint
+    return 0
 }
 
 uninstall_shortcut() {
@@ -4161,7 +4231,7 @@ ${TOOL_NAME} v${TOOL_VERSION} - 个人 DIY 服务器管理工具箱（单文件�
              list | del <域名> | reload | renew [域名|all]
              cert <域名> [--auto|--cert <crt> --key <key>] | uninstall
   ${SHORT_CMD} install [URL]          安装/更新快捷命令 (${INSTALL_BIN})
-  ${SHORT_CMD} self-update [URL]      从 GitHub Raw 地址更新脚本自身
+  ${SHORT_CMD} self-update [URL]      88. 从 GitHub 检查并更新脚本自身（支持 --force/--dry-run）
   ${SHORT_CMD} uninstall              卸载快捷命令
   ${SHORT_CMD} reboot [--dry-run]     99. 强制重启服务器
   ${SHORT_CMD} version                显示版本号
@@ -4214,6 +4284,7 @@ main_menu() {
         printf '  %b3.%b  网站管理\n' "$C_CYAN" "$C_RESET"
         print_line "-" 52
         printf '  %b9.%b  安装/更新快捷命令 (%s)\n' "$C_CYAN" "$C_RESET" "$SHORT_CMD"
+        printf '  %b88.%b 更新脚本\n' "$C_CYAN" "$C_RESET"
         printf '  %b99.%b %b强制重启服务器%b\n' "$C_RED" "$C_RESET" "$C_YELLOW" "$C_RESET"
         printf '  %b0.%b  退出脚本\n' "$C_CYAN" "$C_RESET"
         print_line "-" 52
@@ -4240,6 +4311,13 @@ main_menu() {
                 install_shortcut
                 press_enter
                 ;;
+            88)
+                self_update
+                press_enter
+                if [[ -x "$INSTALL_BIN" && -t 0 ]]; then
+                    exec "$INSTALL_BIN"
+                fi
+                ;;
             99)
                 sys_force_reboot
                 press_enter
@@ -4251,7 +4329,7 @@ main_menu() {
                 continue
                 ;;
             *)
-                log_warn "无效选项: ${choice}（请输入 1 / 2 / 3 / 9 / 99 / 0 后回车）"
+                log_warn "无效选项: ${choice}（请输入 1 / 2 / 3 / 9 / 88 / 99 / 0 后回车）"
                 sleep 1
                 ;;
         esac
