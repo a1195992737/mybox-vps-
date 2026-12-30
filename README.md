@@ -15,15 +15,15 @@ curl -fsSL https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.s
 ```
 
 ```bash
-# 在线更新脚本自身
-mb self-update https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.sh
+# 在线检查并更新脚本自身（也可在主菜单选 88）
+mb self-update
 ```
 
-> 提示：在 `mybox.sh` 顶部填入 `SCRIPT_URL="https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.sh"` 后，菜单 `9` 安装快捷命令与 `mb self-update` 即可免参数直接使用。
+> 默认已内置更新源 `https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.sh`，如需临时更换地址可传入参数或设置 `MYBOX_URL` 环境变量。
 
 ---
 
-## 功能概览（`v0.6.7`）
+## 功能概览（`v0.7.0`）
 
 ### 1. 系统管理
 - 系统信息查询（OS / 内核 / 虚拟化 / CPU / 内存 / Swap / 磁盘 / 网卡 / IP / 流量 / 常用服务）
@@ -53,6 +53,7 @@ mb self-update https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/myb
 
 ### 其他
 - **9. 安装 / 更新快捷命令 (`mb`)**
+- **88. 更新脚本**（自动对比 GitHub 版本、校验语法、原子替换并同步本地文件，更新后自动重启到新版）
 - **99. 强制重启服务器**（交互确认 + `sync` + 强制重启）
 
 ---
