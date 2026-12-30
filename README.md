@@ -46,7 +46,7 @@ mb self-update
 
 ---
 
-## 功能概览（`v0.9.1`）
+## 功能概览（`v0.9.2`）
 
 ### 1. 系统管理
 - 系统信息查询（OS / 内核 / 虚拟化 / CPU / 内存 / Swap+ZRAM / 磁盘 / 网卡 / IP / 流量 / 常用服务）
@@ -83,7 +83,7 @@ mb self-update
 ### 5. Snell v6 代理节点（原 `snell-v6` / `snell.sh`）
 - **跨发行版支持**：兼容 Alpine Linux（OpenRC，自动补装 `gcompat` + `libstdc++`）与 Debian / Ubuntu / RHEL（systemd）
 - **一键部署与全客户端配置输出**：自动下载校验 `snell-server` 并做运行前烟雾测试，输出 **Surge / Clash (Mihomo) / Throne / V2rayN / sing-box** 五种客户端配置，完整支持非交互环境变量（`SB_PORT` / `SB_PSK` / `SB_NAME` / `SB_HOST` / `SB_MODE` / `SB_NETMODE` / `SB_VER` / `SB_NONINTERACTIVE=1`）
-- **日常运维与安全更新**：修改端口 / PSK / 节点名 / 协议模式（`default` / `unshaped` / `unsafe-raw`）、重启、查看日志、内核原子更新（失败自动回滚）、离线卸载（自动清理旧版 `snell.sh` 遗留的 IPv4 优先标记）
+- **日常运维与安全更新**：修改端口 / PSK / 节点名 / 协议模式（`default` / `unshaped` / `unsafe-raw`）、重启、查看日志、内核原子更新（失败自动回滚）、**冲突端口一键接管**（自动识别占用服务如 `sing-box.service`，二次确认停用并重启 Snell，内置防停 `sshd` 保护）、离线卸载（自动清理旧版 `snell.sh` 遗留的 IPv4 优先标记）
 - **IPv6 统一管理**：IPv6 开关统一在「2. 网络管理」操作，避免重复配置与冲突；关闭 IPv6 时自动联动 Snell 仅 IPv4 监听与出口
 
 ### 其他
@@ -130,6 +130,7 @@ snell port                                      # 修改端口 / PSK / 名称 / 
 snell restart                                   # 重启 Snell 服务
 snell log [n]                                   # 查看最近 n 行日志（默认 40）
 snell update [ver]                              # 更新 Snell 内核（失败自动回滚）
+snell takeover [port]                           # 释放冲突端口（停用占用服务如 sing-box）并重启 Snell
 snell migrate                                   # 无缝迁移旧版 snell.sh 到 mybox
 snell uninstall                                 # 离线卸载 Snell v6 及配置
 

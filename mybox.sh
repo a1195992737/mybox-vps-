@@ -23,7 +23,7 @@ set -u
 
 TOOL_NAME="mybox"
 SHORT_CMD="mb"
-TOOL_VERSION="0.9.1"
+TOOL_VERSION="0.9.2"
 
 # 默认更新源（可通过 MYBOX_URL 环境变量覆盖）
 SCRIPT_REPO="a1195992737/mybox-vps-"
@@ -5802,6 +5802,10 @@ SNELL_NAME=""
 SNELL_PUB_V4=""
 SNELL_PUB_V6=""
 SNELL_SERVER_ADDR=""
+SNELL_CONFLICT_PID=""
+SNELL_CONFLICT_PROC=""
+SNELL_CONFLICT_SVC=""
+SNELL_CONFLICT_CMD=""
 
 _snell_strip_ctrl() {
     printf '%s' "$1" | tr -d '\r\n'
@@ -6673,7 +6677,180 @@ _snell_input_params() {
     _snell_ask "Snell PSK(16位以上字母数字)" "$def_psk" SNELL_PSK _snell_valid_psk || return 1
     _snell_ask "节点名称" "$def_name" SNELL_NAME "" || return 1
     SNELL_MODE="$def_mode"
-    _snell_port_in_use "$SNELL_PORT" && log_warn "端口 ${SNELL_PORT} 已被占用，请确认"
+    if _snell_find_port_owner "$SNELL_PORT"; then
+        log_warn "端口 ${SNELL_PORT} 正被 ${SNELL_CONFLICT_SVC:-$SNELL_CONFLICT_PROC} (PID ${SNELL_CONFLICT_PID}) 占用！"
+        if [[ "${SB_NONINTERACTIVE:-0}" != "1" ]]; then
+            _snell_release_port_conflict "$SNELL_PORT" || true
+        fi
+    fi
+    return 0
+}
+
+_snell_find_port_owner() {
+    local tp="$1" line="" pid="" proc="" svc="" cmd=""
+    SNELL_CONFLICT_PID=""
+    SNELL_CONFLICT_PROC=""
+    SNELL_CONFLICT_SVC=""
+    SNELL_CONFLICT_CMD=""
+
+    if has_cmd ss; then
+        line="$(ss -lntp 2>/dev/null | awk -v p="$tp" '
+            NR > 1 && NF >= 4 {
+                addr = $4
+                sub(/.*:/, "", addr)
+                if (addr == p) { print $0; exit }
+            }')"
+        if [[ -n "$line" ]]; then
+            pid="$(printf '%s' "$line" | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' | head -n1)"
+            proc="$(printf '%s' "$line" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n1)"
+        fi
+    elif has_cmd netstat; then
+        line="$(netstat -lntp 2>/dev/null | awk -v p="$tp" '
+            NR > 2 && NF >= 7 {
+                addr = $4
+                sub(/.*:/, "", addr)
+                if (addr == p) { print $7; exit }
+            }')"
+        if [[ "$line" == */* ]]; then
+            pid="${line%%/*}"
+            proc="${line#*/}"
+        fi
+    fi
+
+    [[ -n "$pid" ]] || return 1
+    if [[ -z "$proc" && -r "/proc/${pid}/comm" ]]; then
+        proc="$(tr -d '\r\n' < "/proc/${pid}/comm" 2>/dev/null || true)"
+    fi
+    # 忽略 snell-server 自身
+    [[ "$proc" == "snell-server" ]] && return 1
+
+    if [[ -r "/proc/${pid}/cmdline" ]]; then
+        cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
+    fi
+    if has_cmd systemctl; then
+        if [[ -r "/proc/${pid}/cgroup" ]]; then
+            svc="$(sed -n 's|.*/\([^/]*\.service\)$|\1|p' "/proc/${pid}/cgroup" 2>/dev/null | head -n1)"
+        fi
+        if [[ -z "$svc" ]]; then
+            svc="$(systemctl status "$pid" --no-pager 2>/dev/null | awk 'NR==1 && /\.service$/{print $2; exit}')"
+        fi
+    elif [[ -f /etc/alpine-release ]]; then
+        local pf="" pval="" sname=""
+        for pf in /run/*.pid /var/run/*.pid; do
+            [[ -r "$pf" ]] || continue
+            pval="$(tr -d ' \t\r\n' < "$pf" 2>/dev/null || true)"
+            if [[ "$pval" == "$pid" ]]; then
+                sname="${pf##*/}"
+                sname="${sname%.pid}"
+                if [[ -x "/etc/init.d/${sname}" ]]; then
+                    svc="$sname"
+                    break
+                fi
+            fi
+        done
+    fi
+
+    SNELL_CONFLICT_PID="$pid"
+    SNELL_CONFLICT_PROC="${proc:-unknown}"
+    SNELL_CONFLICT_SVC="$svc"
+    SNELL_CONFLICT_CMD="$cmd"
+    return 0
+}
+
+_snell_release_port_conflict() {
+    local tp="$1" c="" target_label="" i=0
+    _snell_find_port_owner "$tp" || return 0
+
+    case "${SNELL_CONFLICT_PROC}:${SNELL_CONFLICT_SVC}" in
+        sshd:*|*:ssh.service|*:sshd.service|*:sshd|*:dropbear.service|*:dropbear)
+            log_err "安全保护：端口 ${tp} 正被 SSH 服务 (${SNELL_CONFLICT_SVC:-$SNELL_CONFLICT_PROC}) 占用，禁止停用！请为 Snell 更换其他端口。"
+            return 1
+            ;;
+    esac
+
+    target_label="${SNELL_CONFLICT_SVC:-${SNELL_CONFLICT_PROC} (PID ${SNELL_CONFLICT_PID})}"
+    print_kv "冲突端口:" "TCP ${tp}"
+    [[ -n "$SNELL_CONFLICT_SVC" ]] && print_kv "占用服务:" "$SNELL_CONFLICT_SVC"
+    print_kv "占用进程:" "${SNELL_CONFLICT_PROC} (PID ${SNELL_CONFLICT_PID})"
+    [[ -n "$SNELL_CONFLICT_CMD" ]] && print_kv "进程命令:" "$SNELL_CONFLICT_CMD"
+
+    if [[ "${SB_NONINTERACTIVE:-0}" != "1" ]]; then
+        if [[ -n "$SNELL_CONFLICT_SVC" ]]; then
+            _fw_tty_read c "确认停用并禁用开机自启 ${SNELL_CONFLICT_SVC} 以释放端口 ${tp}？[y/N]: " || c=""
+        else
+            _fw_tty_read c "确认结束进程 ${SNELL_CONFLICT_PROC} (PID ${SNELL_CONFLICT_PID}) 以释放端口 ${tp}？[y/N]: " || c=""
+        fi
+        case "$c" in
+            y|Y|yes|YES) ;;
+            *) log_info "已取消停用 ${target_label}。"; return 1 ;;
+        esac
+    fi
+
+    if [[ -n "$SNELL_CONFLICT_SVC" ]]; then
+        if has_cmd systemctl; then
+            systemctl disable --now "$SNELL_CONFLICT_SVC" >/dev/null 2>&1 || systemctl stop "$SNELL_CONFLICT_SVC" >/dev/null 2>&1 || true
+        elif [[ -f /etc/alpine-release ]]; then
+            rc-service "$SNELL_CONFLICT_SVC" stop >/dev/null 2>&1 || true
+            rc-update del "$SNELL_CONFLICT_SVC" default >/dev/null 2>&1 || true
+        fi
+    else
+        kill "$SNELL_CONFLICT_PID" 2>/dev/null || true
+        sleep 1
+        if kill -0 "$SNELL_CONFLICT_PID" 2>/dev/null; then
+            kill -9 "$SNELL_CONFLICT_PID" 2>/dev/null || true
+        fi
+    fi
+
+    for i in 1 2 3 4 5 6; do
+        _snell_find_port_owner "$tp" || break
+        sleep 0.5
+    done
+    if _snell_find_port_owner "$tp"; then
+        log_err "未能释放端口 TCP ${tp}（仍被 ${SNELL_CONFLICT_SVC:-$SNELL_CONFLICT_PROC} PID ${SNELL_CONFLICT_PID} 占用）。"
+        return 1
+    fi
+    log_ok "已停用 ${target_label} 并释放端口 TCP ${tp}！"
+    return 0
+}
+
+snell_takeover_port() {
+    _snell_env_check || return 1
+    local tp="${1:-}"
+    if [[ -z "$tp" ]]; then
+        if ! _snell_load_state; then
+            log_err "尚未安装 Snell v6（未找到 ${SNELL_CONF}）。"
+            return 1
+        fi
+        tp="$SNELL_PORT"
+    elif ! _snell_valid_port "$tp"; then
+        log_err "无效端口号: ${tp}"
+        return 1
+    fi
+
+    print_section "释放冲突端口并重启 Snell"
+    if _snell_find_port_owner "$tp"; then
+        _snell_release_port_conflict "$tp" || return 1
+    else
+        log_info "端口 TCP ${tp} 当前未被其他服务占用。"
+    fi
+
+    if [[ -s "$SNELL_CONF" ]]; then
+        _snell_svc restart || true
+        sleep 2
+        if _snell_running; then
+            log_ok "Snell 服务已启动并接管 TCP ${tp}！"
+            snell_show_info
+            return 0
+        else
+            if [[ "$SNELL_INIT" == "openrc" ]]; then
+                tail -n 15 "$SNELL_LOG" 2>/dev/null || true
+            else
+                journalctl -u snell -n 15 --no-pager 2>/dev/null || true
+            fi
+            log_err "Snell 启动失败，请运行 snell log 查看日志。"
+            return 1
+        fi
+    fi
     return 0
 }
 
@@ -6721,8 +6898,11 @@ snell_change_port() {
     _snell_ask "节点名称" "$def_name" SNELL_NAME "" || return 1
     _snell_ask "协议模式 (default/unshaped/unsafe-raw)" "$def_mode" SNELL_MODE _snell_valid_mode || return 1
 
-    if [[ "$SNELL_PORT" != "$oldp" ]] && _snell_port_in_use "$SNELL_PORT"; then
-        log_warn "端口 ${SNELL_PORT} 已被占用，请确认"
+    if [[ "$SNELL_PORT" != "$oldp" ]] && _snell_find_port_owner "$SNELL_PORT"; then
+        log_warn "端口 ${SNELL_PORT} 正被 ${SNELL_CONFLICT_SVC:-$SNELL_CONFLICT_PROC} (PID ${SNELL_CONFLICT_PID}) 占用！"
+        if [[ "${SB_NONINTERACTIVE:-0}" != "1" ]]; then
+            _snell_release_port_conflict "$SNELL_PORT" || true
+        fi
     fi
     _snell_write_conf
     _snell_svc restart || true
@@ -6929,8 +7109,12 @@ _snell_show_dashboard() {
         printf '  节点配置  : %b尚未安装（选 2 一键安装 Snell v6）%b\n' "$C_GRAY" "$C_RESET"
     fi
     printf '  快捷命令  : %bmb snell%b / %bsnell%b\n' "$C_GREEN" "$C_RESET" "$C_GREEN" "$C_RESET"
+    if (( installed )) && ! _snell_running && _snell_find_port_owner "$SNELL_PORT"; then
+        printf '  %b⚠ 端口 TCP %s 正被 %s (PID %s) 占用，选 7 可停用占用服务并接管%b\n' \
+            "$C_YELLOW" "$SNELL_PORT" "${SNELL_CONFLICT_SVC:-$SNELL_CONFLICT_PROC}" "$SNELL_CONFLICT_PID" "$C_RESET"
+    fi
     if _snell_is_legacy_cmd; then
-        printf '  %b⚠ 检测到旧版独立 snell.sh，建议选 8 一键无缝迁移至 mybox%b\n' "$C_YELLOW" "$C_RESET"
+        printf '  %b⚠ 检测到旧版独立 snell.sh，建议选 9 一键无缝迁移至 mybox%b\n' "$C_YELLOW" "$C_RESET"
     fi
     print_line "-" 60
 }
@@ -6946,8 +7130,9 @@ snell_menu() {
         printf '  %b4.%b  重启 Snell 服务\n' "$C_CYAN" "$C_RESET"
         printf '  %b5.%b  查看运行日志\n' "$C_CYAN" "$C_RESET"
         printf '  %b6.%b  更新 Snell 内核（失败自动回滚）\n' "$C_CYAN" "$C_RESET"
-        printf '  %b7.%b  %b卸载 Snell v6%b\n' "$C_RED" "$C_RESET" "$C_YELLOW" "$C_RESET"
-        printf '  %b8.%b  无缝迁移旧版 snell.sh 到 mybox\n' "$C_CYAN" "$C_RESET"
+        printf '  %b7.%b  释放冲突端口并重启（停用占用服务，如 sing-box）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b8.%b  %b卸载 Snell v6%b\n' "$C_RED" "$C_RESET" "$C_YELLOW" "$C_RESET"
+        printf '  %b9.%b  无缝迁移旧版 snell.sh 到 mybox\n' "$C_CYAN" "$C_RESET"
         print_line "-" 60
         if [[ "$standalone" == "standalone" ]]; then
             printf '  %bm.%b  切换到 mybox 完整主菜单\n' "$C_CYAN" "$C_RESET"
@@ -6970,8 +7155,9 @@ snell_menu() {
             4) snell_restart; press_enter ;;
             5) snell_log; press_enter ;;
             6) snell_update; press_enter ;;
-            7) snell_uninstall; press_enter ;;
-            8) snell_migrate_legacy; press_enter ;;
+            7) snell_takeover_port; press_enter ;;
+            8) snell_uninstall; press_enter ;;
+            9) snell_migrate_legacy; press_enter ;;
             m|M)
                 if [[ "$standalone" == "standalone" ]]; then
                     main_menu
@@ -7008,6 +7194,7 @@ Snell v6 代理节点管理（兼容原 snell-v6 / snell.sh 节点配置与命�
   snell restart            重启 Snell 服务
   snell log [n]            查看最近 n 行日志（默认 40）
   snell update [ver]       更新 Snell 内核（默认 v${SNELL_VER_DEF}，失败自动回滚）
+  snell takeover [port]    释放冲突端口（停用占用服务如 sing-box）并重启 Snell
   snell migrate            将旧版独立 snell.sh 无缝迁移至 mybox（不中断服务）
   snell uninstall          离线卸载 Snell v6 及 /etc/snell 配置
 
@@ -7041,6 +7228,7 @@ _dispatch_snell_cmd() {
         restart|重启)       snell_restart ;;
         log|日志)           snell_log "${1:-40}" ;;
         update|更新内核)    snell_update "${1:-}" ;;
+        takeover|接管|释端口) snell_takeover_port "${1:-}" ;;
         network|网络)       snell_network "${1:-}" ;;
         ipv4)               snell_system_ipv4 ;;
         ipv4-on)            _snell_env_check && _snell_gai_apply && snell_show_system_ipv4 ;;
@@ -7426,7 +7614,7 @@ ${TOOL_NAME} v${TOOL_VERSION} - 个人 DIY 服务器管理工具箱（单文件�
      旧参数: --allow-ip / --allow-asn / --asn-ports / --only-firewall / --dry-run 等
   ${SHORT_CMD} snell [子命令]         5. Snell v6 代理节点（也可直接运行 snell）
      子命令: menu | status | install | info | port | restart | log [n]
-             update [ver] | migrate | uninstall
+             update [ver] | takeover [port] | migrate | uninstall
   ${SHORT_CMD} install [URL]          安装/更新快捷命令 (${INSTALL_BIN}，并同步 fw/vps-init/snell)
   ${SHORT_CMD} self-update [URL]      88. 从 GitHub 检查并更新脚本自身（支持 --force/--dry-run）
   ${SHORT_CMD} uninstall              卸载快捷命令
