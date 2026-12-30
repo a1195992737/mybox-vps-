@@ -23,7 +23,7 @@ set -u
 
 TOOL_NAME="mybox"
 SHORT_CMD="mb"
-TOOL_VERSION="0.9.0"
+TOOL_VERSION="0.9.1"
 
 # 默认更新源（可通过 MYBOX_URL 环境变量覆盖）
 SCRIPT_REPO="a1195992737/mybox-vps-"
@@ -2093,14 +2093,14 @@ net_delete_kernel() {
     log_ok "指定内核卸载完毕，引导已更新！"
 }
 
-# 4.5 / 4.6 开启与关闭 IPv6
+# 4.5 / 4.6 开启与关闭 IPv6（兼容 Debian/Ubuntu/RHEL 与 Alpine/OpenRC，检测 LXC 只读 /proc/sys，并自动联动 Snell）
 net_ipv6_enable() {
     _net_parse_dry_flag "$@"
     _net_require_root || return 1
 
     print_section "开启 IPv6"
     if (( _net_dry_run )); then
-        printf '  %b[DRY-RUN]%b 清理旧配置 disable_ipv6 并写入 %s (=0)\n' "$C_YELLOW" "$C_RESET" "$_net_ipv6_conf"
+        printf '  %b[DRY-RUN]%b 清理旧配置 disable_ipv6 及残留 99-snell-ipv4.conf，写入 %s (=0)\n' "$C_YELLOW" "$C_RESET" "$_net_ipv6_conf"
         _net_apply_sysctl "$_net_ipv6_conf"
         log_ok "演练完成（未修改系统配置）。"
         return 0
@@ -2110,14 +2110,32 @@ net_ipv6_enable() {
     for f in /etc/sysctl.conf /etc/sysctl.d/99-sysctl.conf; do
         [[ -f "$f" ]] && sed -i '/net\.ipv6\.conf\.all\.disable_ipv6/d; /net\.ipv6\.conf\.default\.disable_ipv6/d; /net\.ipv6\.conf\.lo\.disable_ipv6/d' "$f" 2>/dev/null || true
     done
+    # 清理旧版 snell.sh 在 Alpine 遗留的同名段 sysctl 文件，避免重启后覆盖 99-mybox-ipv6.conf
+    if [[ -f "$SNELL_V6_SYSCTL_FILE" ]]; then
+        rm -f "$SNELL_V6_SYSCTL_FILE"
+        log_info "已清理旧版遗留配置: ${SNELL_V6_SYSCTL_FILE}"
+    fi
     mkdir -p /etc/sysctl.d
     cat > "$_net_ipv6_conf" <<'EOF'
 net.ipv6.conf.all.disable_ipv6 = 0
 net.ipv6.conf.default.disable_ipv6 = 0
 net.ipv6.conf.lo.disable_ipv6 = 0
 EOF
+    if [[ -f /etc/alpine-release ]] && has_cmd rc-update; then
+        rc-update add sysctl boot >/dev/null 2>&1 || true
+    fi
     _net_apply_sysctl "$_net_ipv6_conf" || true
-    log_ok "IPv6 已开启！当前状态: $(_net_ipv6_status_line)"
+
+    local dis_all=""
+    [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]] && dis_all=$(< /proc/sys/net/ipv6/conf/all/disable_ipv6)
+    if [[ "$dis_all" == "0" ]]; then
+        log_ok "IPv6 已开启！当前状态: $(_net_ipv6_status_line)"
+    else
+        log_warn "sysctl 写入未生效（当前状态: $(_net_ipv6_status_line)）。"
+        if _is_container; then
+            log_warn "检测到容器（如 LXC）环境，/proc/sys 通常为只读，无法在容器内开关系统 IPv6，请在宿主机配置。"
+        fi
+    fi
 }
 
 net_ipv6_disable() {
@@ -2136,14 +2154,38 @@ net_ipv6_disable() {
     for f in /etc/sysctl.conf /etc/sysctl.d/99-sysctl.conf; do
         [[ -f "$f" ]] && sed -i '/net\.ipv6\.conf\.all\.disable_ipv6/d; /net\.ipv6\.conf\.default\.disable_ipv6/d; /net\.ipv6\.conf\.lo\.disable_ipv6/d' "$f" 2>/dev/null || true
     done
+    rm -f "$SNELL_V6_SYSCTL_FILE" 2>/dev/null || true
     mkdir -p /etc/sysctl.d
     cat > "$_net_ipv6_conf" <<'EOF'
 net.ipv6.conf.all.disable_ipv6 = 1
 net.ipv6.conf.default.disable_ipv6 = 1
 net.ipv6.conf.lo.disable_ipv6 = 0
 EOF
+    if [[ -f /etc/alpine-release ]] && has_cmd rc-update; then
+        rc-update add sysctl boot >/dev/null 2>&1 || true
+    fi
     _net_apply_sysctl "$_net_ipv6_conf" || true
-    log_ok "IPv6 已关闭！当前状态: $(_net_ipv6_status_line)"
+
+    local dis_all=""
+    [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]] && dis_all=$(< /proc/sys/net/ipv6/conf/all/disable_ipv6)
+    if [[ "$dis_all" == "1" ]]; then
+        log_ok "IPv6 已关闭！当前状态: $(_net_ipv6_status_line)"
+    else
+        log_warn "sysctl 写入失败：无法关闭系统内核 IPv6（当前状态: $(_net_ipv6_status_line)）。"
+        if _is_container; then
+            log_warn "LXC 容器通常将 /proc/sys 挂载为只读，无法在容器内关闭系统 IPv6，需在宿主机关闭。"
+        fi
+    fi
+
+    # 自动联动已安装的 Snell：避免关闭 IPv6 后 [::] 绑定失败，同时在 LXC 只读环境下确保节点仍走纯 IPv4
+    if [[ -s "$SNELL_CONF" ]] && _snell_load_state; then
+        if [[ "$SNELL_NETMODE" != "ipv4-only" ]] || grep -q '\[::\]:' "$SNELL_CONF" 2>/dev/null; then
+            SNELL_NETMODE="ipv4-only"
+            _snell_write_conf
+            _snell_svc restart || true
+            log_info "已自动联动将 Snell 节点切换为仅 IPv4 监听与出口（0.0.0.0:${SNELL_PORT}）。"
+        fi
+    fi
 }
 
 # 4.7 优化 DNS（参照 kejilion.sh 的 auto_optimize_dns + set_dns_ui）
@@ -6515,8 +6557,6 @@ snell_migrate_legacy() {
         print_kv "节点名称:" "$SNELL_NAME"
         print_kv "监听端口:" "TCP ${SNELL_PORT}"
         print_kv "协议模式:" "$SNELL_MODE"
-        print_kv "网络模式:" "$(_snell_netmode_label "$SNELL_NETMODE")"
-        print_kv "IPv4优先:" "$(_snell_gai_status_text)"
     else
         log_info "当前尚未安装 Snell v6 节点，可运行 snell install 或在面板中安装。"
     fi
@@ -6581,8 +6621,6 @@ snell_show_info() {
     printf '  监听端口 : %s\n' "$SNELL_PORT"
     printf '  PSK      : %s\n' "$SNELL_PSK"
     printf '  协议模式 : %s\n' "$SNELL_MODE"
-    printf '  网络模式 : %s\n' "$(_snell_netmode_label "$SNELL_NETMODE")"
-    printf '  IPv4优先 : %s\n' "$(_snell_gai_status_text)"
     [[ -n "$SNELL_PUB_V4" ]] && printf '  公网 IPv4: %s\n' "$SNELL_PUB_V4"
     [[ -n "$SNELL_PUB_V6" ]] && printf '  公网 IPv6: %s\n' "$SNELL_PUB_V6"
     [[ -n "${SB_HOST:-}" ]] && printf '  指定地址 : %s\n' "$SNELL_SERVER_ADDR"
@@ -6887,14 +6925,12 @@ _snell_show_dashboard() {
     if (( installed )); then
         printf '  节点名称  : %b%s%b\n' "$C_BOLD" "$SNELL_NAME" "$C_RESET"
         printf '  监听端口  : %bTCP %s%b    协议模式: %s\n' "$C_BOLD" "$SNELL_PORT" "$C_RESET" "$SNELL_MODE"
-        printf '  网络模式  : %s\n' "$(_snell_netmode_label "$SNELL_NETMODE")"
     else
         printf '  节点配置  : %b尚未安装（选 2 一键安装 Snell v6）%b\n' "$C_GRAY" "$C_RESET"
     fi
-    printf '  IPv4 优先 : %s\n' "$(_snell_gai_status_text)"
     printf '  快捷命令  : %bmb snell%b / %bsnell%b\n' "$C_GREEN" "$C_RESET" "$C_GREEN" "$C_RESET"
     if _snell_is_legacy_cmd; then
-        printf '  %b⚠ 检测到旧版独立 snell.sh，建议选 10 一键无缝迁移至 mybox%b\n' "$C_YELLOW" "$C_RESET"
+        printf '  %b⚠ 检测到旧版独立 snell.sh，建议选 8 一键无缝迁移至 mybox%b\n' "$C_YELLOW" "$C_RESET"
     fi
     print_line "-" 60
 }
@@ -6910,10 +6946,8 @@ snell_menu() {
         printf '  %b4.%b  重启 Snell 服务\n' "$C_CYAN" "$C_RESET"
         printf '  %b5.%b  查看运行日志\n' "$C_CYAN" "$C_RESET"
         printf '  %b6.%b  更新 Snell 内核（失败自动回滚）\n' "$C_CYAN" "$C_RESET"
-        printf '  %b7.%b  网络模式（双栈 / IPv4优先 / 仅IPv4）\n' "$C_CYAN" "$C_RESET"
-        printf '  %b8.%b  系统级 IPv4 优先（gai.conf / Alpine sysctl）\n' "$C_CYAN" "$C_RESET"
-        printf '  %b9.%b  %b卸载 Snell v6%b\n' "$C_RED" "$C_RESET" "$C_YELLOW" "$C_RESET"
-        printf '  %b10.%b 无缝迁移旧版 snell.sh 到 mybox\n' "$C_CYAN" "$C_RESET"
+        printf '  %b7.%b  %b卸载 Snell v6%b\n' "$C_RED" "$C_RESET" "$C_YELLOW" "$C_RESET"
+        printf '  %b8.%b  无缝迁移旧版 snell.sh 到 mybox\n' "$C_CYAN" "$C_RESET"
         print_line "-" 60
         if [[ "$standalone" == "standalone" ]]; then
             printf '  %bm.%b  切换到 mybox 完整主菜单\n' "$C_CYAN" "$C_RESET"
@@ -6930,16 +6964,14 @@ snell_menu() {
         ch="$(_sys_trim "$ch")"
 
         case "$ch" in
-            1)  snell_show_info; press_enter ;;
-            2)  snell_install; press_enter ;;
-            3)  snell_change_port; press_enter ;;
-            4)  snell_restart; press_enter ;;
-            5)  snell_log; press_enter ;;
-            6)  snell_update; press_enter ;;
-            7)  snell_network; press_enter ;;
-            8)  snell_system_ipv4; press_enter ;;
-            9)  snell_uninstall; press_enter ;;
-            10) snell_migrate_legacy; press_enter ;;
+            1) snell_show_info; press_enter ;;
+            2) snell_install; press_enter ;;
+            3) snell_change_port; press_enter ;;
+            4) snell_restart; press_enter ;;
+            5) snell_log; press_enter ;;
+            6) snell_update; press_enter ;;
+            7) snell_uninstall; press_enter ;;
+            8) snell_migrate_legacy; press_enter ;;
             m|M)
                 if [[ "$standalone" == "standalone" ]]; then
                     main_menu
@@ -6962,7 +6994,7 @@ snell_menu() {
 
 snell_cli_usage() {
     cat <<EOF
-Snell v6 代理节点管理（兼容原 snell-v6 / snell.sh 全部命令与环境变量）
+Snell v6 代理节点管理（兼容原 snell-v6 / snell.sh 节点配置与命令）
 
 交互式面板:
   snell                    直接进入 Snell v6 管理面板（非交互模式自动安装或显示节点）
@@ -6976,12 +7008,10 @@ Snell v6 代理节点管理（兼容原 snell-v6 / snell.sh 全部命令与环�
   snell restart            重启 Snell 服务
   snell log [n]            查看最近 n 行日志（默认 40）
   snell update [ver]       更新 Snell 内核（默认 v${SNELL_VER_DEF}，失败自动回滚）
-  snell network [mode]     切换网络模式 (dual | prefer-ipv4 | ipv4-only)
-  snell ipv4               系统级 IPv4 优先菜单
-  snell ipv4-on            启用系统级 IPv4 优先 (glibc gai.conf / musl sysctl)
-  snell ipv4-off           恢复系统级 IPv4 默认设置
   snell migrate            将旧版独立 snell.sh 无缝迁移至 mybox（不中断服务）
   snell uninstall          离线卸载 Snell v6 及 /etc/snell 配置
+
+提示: IPv6 开关统一在「网络管理」(mb net ipv6-on / ipv6-off) 中管理，关闭时自动联动 Snell 仅 IPv4。
 
 兼容原 snell.sh 环境变量（支持非交互部署）:
   SB_PORT=...              监听端口 (1-65535)
@@ -7396,8 +7426,7 @@ ${TOOL_NAME} v${TOOL_VERSION} - 个人 DIY 服务器管理工具箱（单文件�
      旧参数: --allow-ip / --allow-asn / --asn-ports / --only-firewall / --dry-run 等
   ${SHORT_CMD} snell [子命令]         5. Snell v6 代理节点（也可直接运行 snell）
      子命令: menu | status | install | info | port | restart | log [n]
-             update [ver] | network [mode] | ipv4 | ipv4-on | ipv4-off
-             migrate | uninstall
+             update [ver] | migrate | uninstall
   ${SHORT_CMD} install [URL]          安装/更新快捷命令 (${INSTALL_BIN}，并同步 fw/vps-init/snell)
   ${SHORT_CMD} self-update [URL]      88. 从 GitHub 检查并更新脚本自身（支持 --force/--dry-run）
   ${SHORT_CMD} uninstall              卸载快捷命令
@@ -7454,7 +7483,7 @@ main_menu() {
         printf '  %b2.%b  网络管理\n' "$C_CYAN" "$C_RESET"
         printf '  %b3.%b  网站管理\n' "$C_CYAN" "$C_RESET"
         printf '  %b4.%b  防火墙与隐身加固 %b(nftables / 白名单 / ASN / 一键初始化)%b\n' "$C_CYAN" "$C_RESET" "$C_GRAY" "$C_RESET"
-        printf '  %b5.%b  Snell v6 代理节点 %b(安装 / 节点配置 / 网络模式 / IPv4优先)%b\n' "$C_CYAN" "$C_RESET" "$C_GRAY" "$C_RESET"
+        printf '  %b5.%b  Snell v6 代理节点 %b(安装 / 节点配置 / 内核更新 / 日志)%b\n' "$C_CYAN" "$C_RESET" "$C_GRAY" "$C_RESET"
         print_line "-" 52
         printf '  %b9.%b  安装/更新快捷命令 (%s / fw / snell)\n' "$C_CYAN" "$C_RESET" "$SHORT_CMD"
         printf '  %b88.%b 更新脚本\n' "$C_CYAN" "$C_RESET"

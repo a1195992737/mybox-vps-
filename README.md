@@ -46,7 +46,7 @@ mb self-update
 
 ---
 
-## 功能概览（`v0.9.0`）
+## 功能概览（`v0.9.1`）
 
 ### 1. 系统管理
 - 系统信息查询（OS / 内核 / 虚拟化 / CPU / 内存 / Swap+ZRAM / 磁盘 / 网卡 / IP / 流量 / 常用服务）
@@ -61,7 +61,7 @@ mb self-update
 - 顶部默认展示：系统版本、架构、当前内核、BBR 状态、TCP 算法、IPv6 状态（区分公网与内网/ULA）、当前 DNS、防火墙状态（隐身模式实时展示拦截包数）
 - 更新内核 / 删除指定内核（多选 + 防删光保护；LXC 容器环境自动提示由宿主机管理）
 - 开启 / 卸载 BBR + FQ（独立 drop-in 文件，自动兼容清理旧版 `99-bbr.conf`，不清空原有 `sysctl.conf`）
-- 开启 / 关闭 IPv6
+- 开启 / 关闭 IPv6（兼容 Debian / Ubuntu / RHEL 与 Alpine OpenRC，实测校验内核生效并识别 LXC 只读 `/proc/sys`；关闭时自动联动已安装的 Snell 切为纯 IPv4 监听与出口）
 - 优化 DNS（`Google` / `Cloudflare` / `Cisco` / 手动编辑 / 解锁 `chattr -i`）
 - 打开 / 关闭防火墙，并可直达隐身防火墙白名单管理
 
@@ -83,8 +83,8 @@ mb self-update
 ### 5. Snell v6 代理节点（原 `snell-v6` / `snell.sh`）
 - **跨发行版支持**：兼容 Alpine Linux（OpenRC，自动补装 `gcompat` + `libstdc++`）与 Debian / Ubuntu / RHEL（systemd）
 - **一键部署与全客户端配置输出**：自动下载校验 `snell-server` 并做运行前烟雾测试，输出 **Surge / Clash (Mihomo) / Throne / V2rayN / sing-box** 五种客户端配置，完整支持非交互环境变量（`SB_PORT` / `SB_PSK` / `SB_NAME` / `SB_HOST` / `SB_MODE` / `SB_NETMODE` / `SB_VER` / `SB_NONINTERACTIVE=1`）
-- **日常运维与安全更新**：修改端口 / PSK / 节点名 / 协议模式（`default` / `unshaped` / `unsafe-raw`）、重启、查看日志、内核原子更新（失败自动回滚）、离线卸载
-- **网络模式与系统级 IPv4 优先**：支持 `dual`（双栈自动）/ `prefer-ipv4`（IPv4 优先）/ `ipv4-only`（仅 IPv4）；系统级 IPv4 优先自动区分 glibc（`/etc/gai.conf` 备份与还原）与 musl/Alpine（Snell 切仅 IPv4 + `sysctl` 关闭 IPv6，兼容 LXC 只读 `/proc/sys` 降级提示）
+- **日常运维与安全更新**：修改端口 / PSK / 节点名 / 协议模式（`default` / `unshaped` / `unsafe-raw`）、重启、查看日志、内核原子更新（失败自动回滚）、离线卸载（自动清理旧版 `snell.sh` 遗留的 IPv4 优先标记）
+- **IPv6 统一管理**：IPv6 开关统一在「2. 网络管理」操作，避免重复配置与冲突；关闭 IPv6 时自动联动 Snell 仅 IPv4 监听与出口
 
 ### 其他
 - **9. 安装 / 更新快捷命令 (`mb` / `fw` / `snell`)**
@@ -130,9 +130,6 @@ snell port                                      # 修改端口 / PSK / 名称 / 
 snell restart                                   # 重启 Snell 服务
 snell log [n]                                   # 查看最近 n 行日志（默认 40）
 snell update [ver]                              # 更新 Snell 内核（失败自动回滚）
-snell network [dual|prefer-ipv4|ipv4-only]      # 切换网络模式
-snell ipv4                                      # 系统级 IPv4 优先设置菜单
-snell ipv4-on / snell ipv4-off                  # 启用 / 恢复系统级 IPv4 优先
 snell migrate                                   # 无缝迁移旧版 snell.sh 到 mybox
 snell uninstall                                 # 离线卸载 Snell v6 及配置
 
