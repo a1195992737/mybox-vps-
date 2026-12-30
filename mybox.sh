@@ -2,8 +2,8 @@
 # mybox.sh - 个人 DIY 服务器管理工具箱（单文件版）
 # 参照 kejilion.sh 的双模式入口与快捷命令设计，无统计上报，可直接上传 GitHub 一键运行。
 #
-# 一键运行示例（替换下方 URL 为你的 GitHub Raw 地址）：
-#   bash <(curl -sL https://raw.githubusercontent.com/<user>/<repo>/main/mybox.sh)
+# 一键运行：
+#   bash <(curl -sL https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.sh)
 #
 # 常用参数：
 #   mb                      打开交互式菜单
@@ -24,7 +24,7 @@ TOOL_VERSION="0.6.7"
 
 # 上传 GitHub 后填入你的 Raw 文件直链，即可支持 bash <(curl ...) 一键安装和自更新
 # 例如：SCRIPT_URL="https://raw.githubusercontent.com/yourname/mybox/main/mybox.sh"
-SCRIPT_URL="${MYBOX_URL:-}"
+SCRIPT_URL="${MYBOX_URL:-https://raw.githubusercontent.com/a1195992737/mybox-vps-/main/mybox.sh}"
 
 # 默认安装路径：root -> /usr/local/bin/mb，普通用户 -> ~/.local/bin/mb
 if [[ -n "${MYBOX_PREFIX:-}" ]]; then
