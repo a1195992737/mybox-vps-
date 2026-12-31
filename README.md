@@ -46,7 +46,7 @@ mb self-update
 
 ---
 
-## 功能概览（`v0.10.0`）
+## 功能概览（`v0.11.0`）
 
 > 已在 **Debian / Ubuntu (systemd)** 与 **Alpine Linux (OpenRC)** 上验证通过。
 
@@ -92,6 +92,7 @@ mb self-update
 - **状态面板**：实时展示容器健康状态、Vaultwarden 版本、域名与本地端口、公开注册/邀请开关、真实 IP 头、Caddy 反代（自动识别 Cloudflare AOP mTLS）、内存/CPU、已注册用户数、数据库大小、自动备份计划与最近备份概览
 - **一致性热备份**：自动生成独立备份脚本 `/usr/local/bin/vw-backup`，优先 `sqlite3 .backup`（回退容器内置 `backup`）+ `PRAGMA integrity_check` 校验，打包数据库、密钥、附件与配置文件（`chmod 600`）并自动轮转清理旧备份
 - **定时自动备份与恢复**：支持每天/每 12 小时/每周/自定义 cron 周期与保留份数配置（默认每天 `03:30`、保留 14 份），交互式备份恢复（恢复前自动先备份当前状态）
+- **阿里云 OSS 异地备份（`ossutil`）**：内置一键安装 `ossutil`、RAM AK/SK 与 AES-256-PBKDF2 上传前加密配置（仅本地 `600` 权限）、测试上传、远端列表查看与开关；自动备份后无缝同步至 OSS（失败不影响本地备份）
 - **日常运维**：一键切换 `SIGNUPS_ALLOWED` 开关并重建容器、重启容器、查看最近运行日志
 
 ### 其他
