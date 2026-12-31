@@ -46,24 +46,26 @@ mb self-update
 
 ---
 
-## 功能概览（`v0.9.2`）
+## 功能概览（`v0.9.3`）
+
+> 已在 **Debian / Ubuntu (systemd)** 与 **Alpine Linux (OpenRC)** 上验证通过。
 
 ### 1. 系统管理
 - 系统信息查询（OS / 内核 / 虚拟化 / CPU / 内存 / Swap+ZRAM / 磁盘 / 网卡 / IP / 流量 / 常用服务）
-- 系统更新、系统清理（兼容 `dnf` / `yum` / `apt` / `apk` / `pacman` / `zypper` / `opkg`）
+- 系统更新、系统清理（兼容 `dnf` / `yum` / `apt` / `apk` / `pacman` / `zypper` / `opkg`；Alpine 升级内核包后自动提示重启）
 - 修改登录密码
-- 开启 root 密码登录（安全处理 `sshd_config.d/*.conf` 覆盖项，保留原有密钥登录，`sshd -T` 复核生效）
-- 修改 SSH 连接端口（校验占用 + `sshd -t` + 兼容 `ssh.socket` `override.conf` + 自动联动 ufw/firewalld/隐身 nftables 放行 + 监听检测 + 失败自动回滚）
+- 开启 root 密码登录（安全处理 `sshd_config.d/*.conf` 覆盖项，保留原有密钥登录，兼容 Alpine `sshd.pam` 校验与复核）
+- 修改 SSH 连接端口（校验占用 + `sshd -t` / `sshd.pam -t` + 兼容 `ssh.socket` `override.conf` 与 OpenRC `sshd` + 自动联动 ufw/firewalld/隐身 nftables 放行 + 监听检测 + 失败自动回滚）
 - 修改主机名、修改系统时区
-- 开启 / 调整 / 关闭 ZRAM 交换空间（`zramctl --find` 动态创建，优选 `zstd` 回退 `lz4`，自动持久化 `zram-swap.service`）
+- 开启 / 调整 / 关闭 ZRAM 交换空间（`zramctl --find` 动态创建，Alpine 自动补装 `util-linux-misc`，优选 `zstd` 回退 `lz4`，支持 systemd `zram-swap.service` 与 Alpine OpenRC `/etc/init.d/zram-swap` 开机自启）
 
 ### 2. 网络管理
 - 顶部默认展示：系统版本、架构、当前内核、BBR 状态、TCP 算法、IPv6 状态（区分公网与内网/ULA）、当前 DNS、防火墙状态（隐身模式实时展示拦截包数）
-- 更新内核 / 删除指定内核（多选 + 防删光保护；LXC 容器环境自动提示由宿主机管理）
+- 更新内核 / 删除指定内核（多选 + 防删光保护；LXC 容器环境与 Alpine `apk` 单内核包自动提示）
 - 开启 / 卸载 BBR + FQ（独立 drop-in 文件，自动兼容清理旧版 `99-bbr.conf`，不清空原有 `sysctl.conf`）
-- 开启 / 关闭 IPv6（兼容 Debian / Ubuntu / RHEL 与 Alpine OpenRC，实测校验内核生效并识别 LXC 只读 `/proc/sys`；关闭时自动联动已安装的 Snell 切为纯 IPv4 监听与出口）
+- 开启 / 关闭 IPv6（兼容 Debian / Ubuntu / RHEL 与 Alpine OpenRC，实测校验内核生效并识别 LXC 只读 `/proc/sys`；Alpine 开启时自动无中断恢复静态 `inet6` 地址与默认路由；关闭时自动联动已安装的 Snell 切为纯 IPv4 监听与出口）
 - 优化 DNS（`Google` / `Cloudflare` / `Cisco` / 手动编辑 / 解锁 `chattr -i`）
-- 打开 / 关闭防火墙，并可直达隐身防火墙白名单管理
+- 打开 / 关闭防火墙（Alpine 下自动阻止误启无 SSH 放行的默认 `/etc/nftables.nft`，关闭时同步清空 nftables 规则集），并可直达隐身防火墙白名单管理
 
 ### 3. 网站管理
 - **1. Docker 管理**：安装/更新、全局状态、容器 / 镜像 / 网络 / 数据卷管理、资源清理、编辑 `daemon.json`、Docker IPv6 开关、卸载
@@ -74,11 +76,11 @@ mb self-update
   - 站点编号选择、校验配置并重载、手动续期证书（备份 + 失败自动回滚）、证书模式一键切换
 
 ### 4. 防火墙与隐身加固（原 `vps-stealth-init`）
-- 顶部实时状态面板：系统、本机 IP、当前 SSH 来源 IP、SSH 端口、BBR/FQ、ZRAM、防火墙运行状态与已静默拦截包数、ASN 白名单、竖向编号固定白名单（含 `[全端口]` / `[端口: xxx]`、`[当前SSH]` 与 `# 备注`）以及第三方脏表残留提示
-- **一键全新 VPS 初始化**：交互确认 SSH 端口（默认 `55555`）、ZRAM（默认 `1G`）、BBR+FQ、固定白名单 IP、可选 ASN 白名单与 90 秒防锁死自动回滚
+- 顶部实时状态面板：系统、本机 IP、当前 SSH 来源 IP（兼容 Alpine `doas`/`su` 剥离环境变量时从祖先进程兜底识别）、SSH 端口、BBR/FQ、ZRAM、防火墙运行状态与开机自启状态（兼容 systemd 与 OpenRC）、已静默拦截包数、ASN 白名单、竖向编号固定白名单（含 `[全端口]` / `[端口: xxx]`、`[当前SSH]` 与 `# 备注`）以及第三方脏表残留提示
+- **一键全新 VPS 初始化**：交互确认 SSH 端口（默认 `55555`）、ZRAM（默认 `1G`）、BBR+FQ、固定白名单 IP、可选 ASN 白名单与 90 秒防锁死自动回滚（systemd 与 OpenRC 均支持），Alpine 自动同步 `/etc/conf.d/nftables` 并启用 OpenRC `nftables` 开机自启
 - **固定白名单管理**：追加 IP（可单独指定放行端口与备注，自动去重合并）、批量删除（`4,5,6` / `4-6`，防删当前 SSH）、批量修改放行端口（支持 `+41253` 追加、`-35222` 移除、覆盖、`all` 全端口，防锁死当前 SSH）、批量备注、覆盖重设
 - **ASN 白名单管理**：自动从 RIPEstat 拉取最新 BGP 前缀并聚合 IPv4/IPv6，支持端口限定与 `+`/`-` 增删、一键清空
-- **脏表清理与验收**：一键清理第三方脚本生成的 `iptables-nft` 脏表并重载、查看完整 `nftables` 规则与实时计数、系统全量状态验收、防火墙开关/还原配置与旧版迁移
+- **脏表清理与验收**：一键清理第三方脚本生成的 `iptables-nft` 脏表并重载、查看完整 `nftables` 规则与实时计数、系统全量状态验收（`ss` 缺失时自动回退 `netstat`）、防火墙开关/还原配置与旧版迁移
 
 ### 5. Snell v6 代理节点（原 `snell-v6` / `snell.sh`）
 - **跨发行版支持**：兼容 Alpine Linux（OpenRC，自动补装 `gcompat` + `libstdc++`）与 Debian / Ubuntu / RHEL（systemd）

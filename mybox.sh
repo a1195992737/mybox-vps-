@@ -23,7 +23,7 @@ set -u
 
 TOOL_NAME="mybox"
 SHORT_CMD="mb"
-TOOL_VERSION="0.9.2"
+TOOL_VERSION="0.9.3"
 
 # 默认更新源（可通过 MYBOX_URL 环境变量覆盖）
 SCRIPT_REPO="a1195992737/mybox-vps-"
@@ -98,6 +98,16 @@ has_cmd() {
 
 is_root() {
     [[ "${EUID:-$(id -u)}" -eq 0 ]]
+}
+
+# Alpine 若启用 openssh-server-pam 且配置 UsePAM yes，优先用 sshd.pam 校验与查询，避免刷 Unsupported option UsePAM
+_ssh_bin() {
+    if [[ -f /etc/alpine-release ]] && has_cmd sshd.pam \
+        && grep -rEq '^[[:space:]]*UsePAM[[:space:]]+yes' /etc/ssh/sshd_config /etc/ssh/sshd_config.d 2>/dev/null; then
+        printf 'sshd.pam'
+    elif has_cmd sshd; then
+        printf 'sshd'
+    fi
 }
 
 print_line() {
@@ -418,10 +428,11 @@ _sysinfo_network() {
 }
 
 _sysinfo_services() {
-    local ssh_port="" fw_status="未检测" docker_ver="" web_found=()
+    local ssh_port="" fw_status="未检测" docker_ver="" web_found=() sshd_cmd=""
 
-    if has_cmd sshd; then
-        ssh_port=$(sshd -T 2>/dev/null | awk '$1=="port"{printf "%s ", $2}')
+    sshd_cmd="$(_ssh_bin)"
+    if [[ -n "$sshd_cmd" ]]; then
+        ssh_port=$("$sshd_cmd" -T 2>/dev/null | awk '$1=="port"{printf "%s ", $2}')
     fi
     if [[ -z "$ssh_port" && -r /etc/ssh/sshd_config ]]; then
         ssh_port=$(awk '/^[[:space:]]*Port[[:space:]]+/{printf "%s ", $2}' /etc/ssh/sshd_config)
@@ -617,6 +628,9 @@ sys_update() {
     elif has_cmd apk; then
         _run_step apk update
         _run_step apk upgrade
+        if (( ! _maint_dry_run )) && [[ ! -d "/lib/modules/$(uname -r)" ]]; then
+            log_warn "检测到内核包已更新（当前运行内核 $(uname -r) 的模块目录已被新内核替换），请尽快执行 reboot 重启后再启用 BBR / ZRAM / nftables 等内核模块功能。"
+        fi
     elif has_cmd pacman; then
         _run_step pacman -Syu --noconfirm
     elif has_cmd zypper; then
@@ -857,7 +871,9 @@ _enable_ssh_password_config() {
     fi
 
     # 3. 校验配置，失败则按备份全部回滚
-    if has_cmd sshd && ! sshd -t; then
+    local sshd_cmd=""
+    sshd_cmd="$(_ssh_bin)"
+    if [[ -n "$sshd_cmd" ]] && ! "$sshd_cmd" -t; then
         log_err "sshd 配置校验失败，正在自动回滚..."
         for f in "${changed_files[@]}"; do
             [[ -f "${f}.mybox.bak" ]] && mv -f "${f}.mybox.bak" "$f" 2>/dev/null || true
@@ -875,10 +891,10 @@ _enable_ssh_password_config() {
     fi
 
     # 5. 通过 sshd -T 验证最终生效值
-    if has_cmd sshd; then
+    if [[ -n "$sshd_cmd" ]]; then
         local eff_root="" eff_pw=""
-        eff_root=$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2; exit}')
-        eff_pw=$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication"{print $2; exit}')
+        eff_root=$("$sshd_cmd" -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2; exit}')
+        eff_pw=$("$sshd_cmd" -T 2>/dev/null | awk '$1=="passwordauthentication"{print $2; exit}')
         if [[ "$eff_pw" == "yes" && ( "$target_user" != "root" || "$eff_root" == "yes" ) ]]; then
             log_ok "已生效: PermitRootLogin=${eff_root:-?}  PasswordAuthentication=${eff_pw:-?}（原密钥登录已保留）"
         else
@@ -907,9 +923,11 @@ sys_enable_root_passwd() {
     fi
 
     print_section "开启 root 密码登录"
-    if has_cmd sshd; then
-        eff_root=$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2; exit}')
-        eff_pw=$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication"{print $2; exit}')
+    local sshd_cmd=""
+    sshd_cmd="$(_ssh_bin)"
+    if [[ -n "$sshd_cmd" ]]; then
+        eff_root=$("$sshd_cmd" -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2; exit}')
+        eff_pw=$("$sshd_cmd" -T 2>/dev/null | awk '$1=="passwordauthentication"{print $2; exit}')
         print_kv "当前 Root 登录:" "${eff_root:-未知}"
         print_kv "当前密码登录:" "${eff_pw:-未知}"
     fi
@@ -948,9 +966,10 @@ sys_enable_root_passwd() {
 }
 
 _ssh_current_ports() {
-    local ports=""
-    if has_cmd sshd; then
-        ports=$(sshd -T 2>/dev/null | awk '$1=="port"{printf "%s ", $2}')
+    local ports="" sshd_cmd=""
+    sshd_cmd="$(_ssh_bin)"
+    if [[ -n "$sshd_cmd" ]]; then
+        ports=$("$sshd_cmd" -T 2>/dev/null | awk '$1=="port"{printf "%s ", $2}')
     fi
     if [[ -z "$ports" && -r /etc/ssh/sshd_config ]]; then
         ports=$(awk '/^[[:space:]]*Port[[:space:]]+/{printf "%s ", $2}' /etc/ssh/sshd_config)
@@ -963,6 +982,8 @@ _ssh_restart_service() {
     local mode="${1:-service}"
     if [[ "$mode" == "socket" ]]; then
         systemctl daemon-reload && systemctl restart ssh.socket ssh.service
+    elif [[ -f /etc/alpine-release ]] && has_cmd rc-service; then
+        rc-service sshd restart
     elif has_cmd apk; then
         service sshd restart
     elif has_cmd systemctl && systemctl cat ssh.service >/dev/null 2>&1; then
@@ -1069,7 +1090,9 @@ sys_change_ssh_port() {
         fi
     fi
 
-    if has_cmd sshd && ! sshd -t; then
+    local sshd_cmd=""
+    sshd_cmd="$(_ssh_bin)"
+    if [[ -n "$sshd_cmd" ]] && ! "$sshd_cmd" -t; then
         log_err "当前 sshd 配置本身存在错误，请先修复后再改端口。"
         return 1
     fi
@@ -1077,7 +1100,7 @@ sys_change_ssh_port() {
     cp -p "$config" "${config}.bak" || { log_err "备份 ${config} 失败。"; return 1; }
     if ! sed -i -e "1i Port ${new_port}" -e '/^[[:space:]]*[Pp][Oo][Rr][Tt][[:space:]=]/d' "$config" \
         || ! grep -Fxq "Port ${new_port}" "$config" \
-        || ! sshd -t; then
+        || { [[ -n "$sshd_cmd" ]] && ! "$sshd_cmd" -t; }; then
         log_err "新配置写入或 sshd -t 校验失败，正在恢复原配置..."
         cp -p "${config}.bak" "$config" 2>/dev/null || true
         return 1
@@ -1337,7 +1360,13 @@ sys_zram_configure() {
     if [[ "$zram_size" == "off" || "$zram_size" == "disable" || "$zram_size" == "0" ]]; then
         print_section "关闭并移除 ZRAM 交换空间"
         if (( dry_run )); then
-            printf '  %b[DRY-RUN]%b 停止/禁用 zram-swap.service，swapoff 并 reset /dev/zram*\n' "$C_YELLOW" "$C_RESET"
+            if has_cmd systemctl; then
+                printf '  %b[DRY-RUN]%b 停止/禁用 zram-swap.service，swapoff 并 reset /dev/zram*\n' "$C_YELLOW" "$C_RESET"
+            elif has_cmd rc-service; then
+                printf '  %b[DRY-RUN]%b 停止/移除 OpenRC zram-swap 服务，swapoff 并 reset /dev/zram*\n' "$C_YELLOW" "$C_RESET"
+            else
+                printf '  %b[DRY-RUN]%b swapoff 并 reset /dev/zram*\n' "$C_YELLOW" "$C_RESET"
+            fi
             log_ok "演练完成（未修改 ZRAM）。"
             return 0
         fi
@@ -1346,6 +1375,11 @@ sys_zram_configure() {
             systemctl disable zram-swap.service 2>/dev/null || true
             rm -f /etc/systemd/system/zram-swap.service
             systemctl daemon-reload
+        elif has_cmd rc-service; then
+            rc-service zram-swap stop 2>/dev/null || true
+            rc-update del zram-swap boot 2>/dev/null || true
+            rc-update del zram-swap default 2>/dev/null || true
+            rm -f /etc/init.d/zram-swap
         fi
         local d
         for d in /dev/zram*; do
@@ -1386,8 +1420,15 @@ sys_zram_configure() {
     fi
 
     if (( dry_run )); then
+        if [[ -f /etc/alpine-release ]] && ! has_cmd zramctl; then
+            printf '  %b[DRY-RUN]%b apk add --no-cache util-linux-misc\n' "$C_YELLOW" "$C_RESET"
+        fi
         printf '  %b[DRY-RUN]%b modprobe zram && zramctl --find --size %s --algorithm zstd/lz4\n' "$C_YELLOW" "$C_RESET" "$zram_size"
-        printf '  %b[DRY-RUN]%b 写入 /etc/systemd/system/zram-swap.service 并 systemctl enable --now\n' "$C_YELLOW" "$C_RESET"
+        if has_cmd systemctl; then
+            printf '  %b[DRY-RUN]%b 写入 /etc/systemd/system/zram-swap.service 并 systemctl enable --now\n' "$C_YELLOW" "$C_RESET"
+        elif has_cmd rc-service && [[ -f /etc/alpine-release ]]; then
+            printf '  %b[DRY-RUN]%b 写入 /etc/init.d/zram-swap 并 rc-update add zram-swap boot && rc-service zram-swap start\n' "$C_YELLOW" "$C_RESET"
+        fi
         log_ok "演练完成（未修改 ZRAM）。"
         return 0
     fi
@@ -1397,16 +1438,30 @@ sys_zram_configure() {
     fi
 
     if ! has_cmd zramctl; then
-        log_err "未找到 zramctl 命令（通常由 util-linux 提供）。"
+        if [[ -f /etc/alpine-release ]] && has_cmd apk; then
+            log_info "正在安装 Alpine ZRAM 工具包: util-linux-misc"
+            if ! apk add --no-cache util-linux-misc >/dev/null 2>&1; then
+                log_err "安装 util-linux-misc 失败，请手动执行: apk add util-linux-misc"
+                return 1
+            fi
+        fi
+    fi
+    if ! has_cmd zramctl; then
+        log_err "未找到 zramctl 命令（通常由 util-linux / util-linux-misc 提供）。"
         return 1
     fi
     if ! modprobe zram 2>/dev/null; then
-        log_err "加载 zram 内核模块失败（容器或精简内核可能不支持 ZRAM）。"
+        if [[ -f /etc/alpine-release && ! -d "/lib/modules/$(uname -r)" ]]; then
+            log_err "加载 zram 内核模块失败：内核刚升级且尚未重启（缺少 /lib/modules/$(uname -r)），请先重启后再试。"
+        else
+            log_err "加载 zram 内核模块失败（容器或精简内核可能不支持 ZRAM）。"
+        fi
         return 1
     fi
 
     log_info "正在配置 ZRAM 交换空间 (${zram_size})..."
     has_cmd systemctl && systemctl stop zram-swap.service 2>/dev/null || true
+    has_cmd rc-service && rc-service zram-swap stop 2>/dev/null || true
     local d
     for d in /dev/zram*; do
         if [[ -b "$d" ]]; then
@@ -1437,6 +1492,46 @@ EOF
             return 1
         fi
         log_ok "ZRAM (${zram_size}) 已启用并设为开机自启。"
+    elif has_cmd rc-service && [[ -f /etc/alpine-release ]]; then
+        cat <<EOF > /etc/init.d/zram-swap
+#!/sbin/openrc-run
+description="Configure ${zram_size} ZRAM swap device"
+
+depend() {
+    need localmount
+    before swap
+}
+
+start() {
+    ebegin "Starting ZRAM swap (${zram_size})"
+    modprobe zram || return 1
+    local d dev=""
+    for d in /dev/zram*; do
+        [ -b "\$d" ] && swapoff "\$d" 2>/dev/null || true
+        [ -b "\$d" ] && zramctl --reset "\$d" 2>/dev/null || true
+    done
+    dev=\$(zramctl --find --size "${zram_size}" --algorithm zstd 2>/dev/null || zramctl --find --size "${zram_size}" --algorithm lz4) || return 1
+    mkswap "\$dev" >/dev/null && swapon -p 100 "\$dev"
+    eend \$?
+}
+
+stop() {
+    ebegin "Stopping ZRAM swap"
+    local d
+    for d in /dev/zram*; do
+        [ -b "\$d" ] && swapoff "\$d" 2>/dev/null || true
+        [ -b "\$d" ] && zramctl --reset "\$d" 2>/dev/null || true
+    done
+    eend 0
+}
+EOF
+        chmod +x /etc/init.d/zram-swap
+        rc-update add zram-swap boot >/dev/null 2>&1 || true
+        if ! rc-service zram-swap start; then
+            log_err "启动 OpenRC zram-swap 服务失败。"
+            return 1
+        fi
+        log_ok "ZRAM (${zram_size}) 已启用并设为 OpenRC 开机自启。"
     else
         local dev=""
         dev=$(zramctl --find --size "${zram_size}" --algorithm zstd 2>/dev/null || zramctl --find --size "${zram_size}" --algorithm lz4) || {
@@ -1444,7 +1539,7 @@ EOF
             return 1
         }
         mkswap "$dev" && swapon -p 100 "$dev" || { log_err "激活 ZRAM Swap 失败。"; return 1; }
-        log_ok "ZRAM (${zram_size}) 已启用（非 systemd 环境，未配置开机自启）。"
+        log_ok "ZRAM (${zram_size}) 已启用（非 systemd/OpenRC 环境，未配置开机自启）。"
     fi
     zramctl || true
 }
@@ -1993,6 +2088,9 @@ net_delete_kernel() {
     elif has_cmd rpm; then
         pkg_type="rpm"
         mapfile -t kernel_list < <(rpm -qa 2>/dev/null | grep -E '^kernel(-ml|-lt|-uek|-rt|-plus)?(-image|-core|-modules|-devel|-headers)?-[0-9]' | sort -V)
+    elif has_cmd apk; then
+        log_info "Alpine Linux (apk) 仅维护单一内核包（如 linux-virt / linux-lts），升级时自动替换旧内核，无需手动删除。"
+        return 0
     else
         log_err "当前系统包管理器暂不支持交互式删除内核。"
         return 1
@@ -2129,6 +2227,29 @@ EOF
     local dis_all=""
     [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]] && dis_all=$(< /proc/sys/net/ipv6/conf/all/disable_ipv6)
     if [[ "$dis_all" == "0" ]]; then
+        # 关闭 IPv6 时内核会清空静态 IPv6 地址与默认路由；若 Alpine /etc/network/interfaces 有静态 inet6 配置，无中断恢复地址与默认路由
+        if [[ -f /etc/alpine-release && -r /etc/network/interfaces ]] && has_cmd ip \
+            && [[ -z "$(ip -6 addr show scope global 2>/dev/null)" ]]; then
+            local _v6_line="" _v6_dev="" _v6_addr="" _v6_gw=""
+            while IFS= read -r _v6_line; do
+                if [[ "$_v6_line" =~ ^[[:space:]]*iface[[:space:]]+([^[:space:]]+)[[:space:]]+inet6[[:space:]]+static ]]; then
+                    _v6_dev="${BASH_REMATCH[1]}"
+                    _v6_addr=""
+                    _v6_gw=""
+                elif [[ "$_v6_line" =~ ^[[:space:]]*(iface|auto|allow-) ]]; then
+                    _v6_dev=""
+                elif [[ -n "$_v6_dev" ]]; then
+                    if [[ "$_v6_line" =~ ^[[:space:]]+address[[:space:]]+([^[:space:]]+) ]]; then
+                        _v6_addr="${BASH_REMATCH[1]}"
+                        ip -6 addr replace "$_v6_addr" dev "$_v6_dev" 2>/dev/null || true
+                    elif [[ "$_v6_line" =~ ^[[:space:]]+gateway[[:space:]]+([^[:space:]]+) ]]; then
+                        _v6_gw="${BASH_REMATCH[1]}"
+                        ip -6 route replace default via "$_v6_gw" dev "$_v6_dev" metric 1 onlink 2>/dev/null \
+                            || ip -6 route replace default via "$_v6_gw" dev "$_v6_dev" 2>/dev/null || true
+                    fi
+                fi
+            done < /etc/network/interfaces
+        fi
         log_ok "IPv6 已开启！当前状态: $(_net_ipv6_status_line)"
     else
         log_warn "sysctl 写入未生效（当前状态: $(_net_ipv6_status_line)）。"
@@ -2376,12 +2497,48 @@ net_fw_enable() {
         _net_run firewall-cmd --reload
         (( ! _net_dry_run )) && log_ok "firewalld 防火墙已开启！当前状态: $(_net_fw_status_line)"
     elif has_cmd nft; then
-        log_warn "检测到 nftables（开启前请确认 /etc/nftables.conf 或 /etc/nftables.nft 已放行 SSH 端口 ${ssh_ports}）。"
         if has_cmd systemctl; then
+            log_warn "检测到 nftables（开启前请确认 /etc/nftables.conf 已放行 SSH 端口 ${ssh_ports}）。"
             _net_run systemctl enable --now nftables
-        elif has_cmd rc-service; then
-            _net_run rc-update add nftables default
-            _net_run rc-service nftables start
+        elif has_cmd rc-service && [[ -f /etc/init.d/nftables ]]; then
+            # Alpine OpenRC 的 /etc/nftables.nft 默认 policy drop 且不放行 SSH，直接启动会锁死 SSH！
+            if [[ -f "$FW_STATE_FILE" && -f /etc/nftables.conf ]]; then
+                if (( ! _net_dry_run )); then
+                    _fw_openrc_sync_nft_conf || true
+                else
+                    printf '  %b[DRY-RUN]%b 同步 /etc/conf.d/nftables rules_file="/etc/nftables.conf"\n' "$C_YELLOW" "$C_RESET"
+                fi
+                _net_run rc-update add nftables default
+                _net_run rc-service nftables start
+            else
+                local openrc_rf="/etc/nftables.nft"
+                if [[ -r /etc/conf.d/nftables ]]; then
+                    local cfg_rf=""
+                    cfg_rf="$(sed -n 's/^[[:space:]]*rules_file="\([^"]*\)".*/\1/p' /etc/conf.d/nftables | tail -n1)"
+                    [[ -n "$cfg_rf" ]] && openrc_rf="$cfg_rf"
+                fi
+                local safe_ssh=0
+                if [[ -r "$openrc_rf" ]]; then
+                    if ! grep -Eq 'hook[[:space:]]+input.*policy[[:space:]]+drop' "$openrc_rf"; then
+                        safe_ssh=1
+                    else
+                        for port in $ssh_ports; do
+                            if grep -Eq "dport[[:space:]]+(\{[^}]*\b${port}\b|${port}\b)" "$openrc_rf" \
+                                || grep -Eq '@whitelist_v[46].*accept' "$openrc_rf"; then
+                                safe_ssh=1
+                                break
+                            fi
+                        done
+                    fi
+                fi
+                if (( ! safe_ssh )); then
+                    log_err "已阻止启动 OpenRC nftables：规则文件 ${openrc_rf} 为默认 DROP 且未检测到 SSH 端口 (${ssh_ports}) 放行规则，直接启动会锁死 SSH！"
+                    log_info "请先使用「4. 防火墙与隐身加固 (mb fw)」生成含当前 SSH 白名单的规则后再启用。"
+                    return 1
+                fi
+                _net_run rc-update add nftables default
+                _net_run rc-service nftables start
+            fi
         elif [[ -f /etc/nftables.conf ]]; then
             _net_run nft -f /etc/nftables.conf
         elif [[ -f /etc/nftables.nft ]]; then
@@ -2423,9 +2580,11 @@ net_fw_disable() {
     if _fw_nft_active; then
         if has_cmd systemctl; then
             _net_run systemctl disable --now nftables
+            _net_run nft flush ruleset || true
         elif has_cmd rc-service; then
-            _net_run rc-service nftables stop
-            _net_run rc-update del nftables default
+            _net_run rc-service nftables stop || true
+            _net_run rc-update del nftables default || true
+            _net_run nft flush ruleset
         else
             _net_run nft flush ruleset
         fi
@@ -4334,10 +4493,58 @@ _fw_ensure_packages() {
     return 0
 }
 
+_fw_openrc_sync_nft_conf() {
+    [[ -f /etc/init.d/nftables ]] || return 1
+    mkdir -p /etc/conf.d
+    if [[ -f /etc/conf.d/nftables ]]; then
+        if grep -Eq '^[[:space:]]*#?[[:space:]]*rules_file=' /etc/conf.d/nftables; then
+            sed -i -E 's|^[[:space:]]*#?[[:space:]]*rules_file=.*|rules_file="/etc/nftables.conf"|' /etc/conf.d/nftables
+        else
+            printf '\nrules_file="/etc/nftables.conf"\n' >> /etc/conf.d/nftables
+        fi
+    else
+        printf 'rules_file="/etc/nftables.conf"\n' > /etc/conf.d/nftables
+    fi
+}
+
+_fw_nft_enabled_text() {
+    if has_cmd systemctl; then
+        systemctl is-enabled nftables 2>/dev/null || echo no
+    elif has_cmd rc-update; then
+        if rc-update show default boot 2>/dev/null | grep -qw nftables; then
+            echo enabled
+        else
+            echo disabled
+        fi
+    else
+        echo 未知
+    fi
+}
+
 _fw_current_ssh_ip() {
     if [[ -n "${SSH_CLIENT:-}" ]]; then
         awk '{print $1}' <<<"${SSH_CLIENT}"
+        return 0
     fi
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then
+        awk '{print $1}' <<<"${SSH_CONNECTION}"
+        return 0
+    fi
+    # Alpine doas / su 可能清空 SSH_CLIENT，向上遍历祖先进程 /proc/<pid>/environ 兜底提取真实来源 IP
+    local p="$$" ppid="" env_val="" depth=0
+    while [[ "$p" =~ ^[0-9]+$ ]] && (( p > 1 && depth < 12 )); do
+        if [[ -r "/proc/${p}/environ" ]]; then
+            env_val=$(tr '\0' '\n' < "/proc/${p}/environ" 2>/dev/null | awk -F= '$1=="SSH_CLIENT" || $1=="SSH_CONNECTION" {print $2; exit}')
+            if [[ -n "$env_val" ]]; then
+                awk '{print $1}' <<<"${env_val}"
+                return 0
+            fi
+        fi
+        ppid=$(awk '{print $4}' "/proc/${p}/stat" 2>/dev/null || true)
+        [[ -n "$ppid" && "$ppid" != "$p" ]] || break
+        p="$ppid"
+        depth=$((depth + 1))
+    done
 }
 
 _fw_normalize_csv() {
@@ -4956,16 +5163,36 @@ PYEOF
         cp -a /etc/nftables.conf /tmp/nftables.conf.bak.vps-init
     fi
 
-    if (( FW_CONFIRM_ROLLBACK_SEC > 0 )) && has_cmd systemd-run; then
-        log_info "已挂起 ${FW_CONFIRM_ROLLBACK_SEC} 秒防锁死自动回滚定时器..."
-        systemctl stop vps-init-nft-rollback.timer 2>/dev/null || true
-        systemctl reset-failed vps-init-nft-rollback.service 2>/dev/null || true
-        if [[ -f /tmp/nftables.conf.bak.vps-init ]]; then
-            systemd-run --unit=vps-init-nft-rollback --on-active="${FW_CONFIRM_ROLLBACK_SEC}s" \
-                /bin/sh -c 'cp -a /tmp/nftables.conf.bak.vps-init /etc/nftables.conf && /usr/sbin/nft -f /etc/nftables.conf' >/dev/null 2>&1 || true
+    local rb_flag="" rb_pid=""
+    if (( FW_CONFIRM_ROLLBACK_SEC > 0 )); then
+        if has_cmd systemd-run; then
+            log_info "已挂起 ${FW_CONFIRM_ROLLBACK_SEC} 秒防锁死自动回滚定时器..."
+            systemctl stop vps-init-nft-rollback.timer 2>/dev/null || true
+            systemctl reset-failed vps-init-nft-rollback.service 2>/dev/null || true
+            if [[ -f /tmp/nftables.conf.bak.vps-init ]]; then
+                systemd-run --unit=vps-init-nft-rollback --on-active="${FW_CONFIRM_ROLLBACK_SEC}s" \
+                    /bin/sh -c 'cp -a /tmp/nftables.conf.bak.vps-init /etc/nftables.conf && /usr/sbin/nft -f /etc/nftables.conf' >/dev/null 2>&1 || true
+            else
+                systemd-run --unit=vps-init-nft-rollback --on-active="${FW_CONFIRM_ROLLBACK_SEC}s" \
+                    /usr/sbin/nft flush ruleset >/dev/null 2>&1 || true
+            fi
         else
-            systemd-run --unit=vps-init-nft-rollback --on-active="${FW_CONFIRM_ROLLBACK_SEC}s" \
-                /usr/sbin/nft flush ruleset >/dev/null 2>&1 || true
+            log_info "已挂起 ${FW_CONFIRM_ROLLBACK_SEC} 秒防锁死自动回滚定时器（后台模式）..."
+            rb_flag="/tmp/vps-init-nft-rollback.$$.armed"
+            : > "$rb_flag"
+            (
+                sleep "${FW_CONFIRM_ROLLBACK_SEC}"
+                if [[ -f "$rb_flag" ]]; then
+                    rm -f "$rb_flag"
+                    if [[ -f /tmp/nftables.conf.bak.vps-init ]]; then
+                        cp -a /tmp/nftables.conf.bak.vps-init /etc/nftables.conf
+                        nft -f /etc/nftables.conf 2>/dev/null || true
+                    else
+                        nft flush ruleset 2>/dev/null || true
+                    fi
+                fi
+            ) </dev/null >/dev/null 2>&1 &
+            rb_pid=$!
         fi
     fi
 
@@ -4987,6 +5214,22 @@ PYEOF
                 return 1
             }
         fi
+    elif has_cmd rc-service && [[ -f /etc/init.d/nftables ]]; then
+        _fw_openrc_sync_nft_conf || true
+        rc-update add nftables default >/dev/null 2>&1 || true
+        if rc-service nftables status >/dev/null 2>&1; then
+            rc-service nftables reload || rc-service nftables restart || {
+                log_err "重载 OpenRC nftables 失败，正在尝试回滚..."
+                [[ -f /tmp/nftables.conf.bak.vps-init ]] && cp -a /tmp/nftables.conf.bak.vps-init /etc/nftables.conf && nft -f /etc/nftables.conf 2>/dev/null || true
+                return 1
+            }
+        else
+            rc-service nftables start || {
+                log_err "启动 OpenRC nftables 失败，正在尝试回滚..."
+                [[ -f /tmp/nftables.conf.bak.vps-init ]] && cp -a /tmp/nftables.conf.bak.vps-init /etc/nftables.conf && nft -f /etc/nftables.conf 2>/dev/null || true
+                return 1
+            }
+        fi
     else
         nft -f /etc/nftables.conf || {
             log_err "应用 /etc/nftables.conf 失败，正在尝试回滚..."
@@ -4996,14 +5239,23 @@ PYEOF
     fi
 
     _fw_save_state
-    log_ok "nftables 规则已生效并设为开机自启。"
+    if has_cmd systemctl || { has_cmd rc-service && [[ -f /etc/init.d/nftables ]]; }; then
+        log_ok "nftables 规则已生效并设为开机自启。"
+    else
+        log_ok "nftables 规则已生效（未检测到 systemd/OpenRC 服务，未配置开机自启）。"
+    fi
 
-    if (( FW_CONFIRM_ROLLBACK_SEC > 0 )) && has_cmd systemd-run; then
+    if (( FW_CONFIRM_ROLLBACK_SEC > 0 )); then
         log_warn "请立刻测试新建 SSH 连接！在 ${FW_CONFIRM_ROLLBACK_SEC} 秒内按 [回车] 确认保留，否则自动回滚..."
         local _ok=""
         if read -r -t "${FW_CONFIRM_ROLLBACK_SEC}" _ok </dev/tty; then
-            systemctl stop vps-init-nft-rollback.timer 2>/dev/null || true
-            systemctl reset-failed vps-init-nft-rollback.service 2>/dev/null || true
+            if has_cmd systemd-run; then
+                systemctl stop vps-init-nft-rollback.timer 2>/dev/null || true
+                systemctl reset-failed vps-init-nft-rollback.service 2>/dev/null || true
+            elif [[ -n "$rb_flag" ]]; then
+                rm -f "$rb_flag"
+                [[ -n "$rb_pid" ]] && kill "$rb_pid" 2>/dev/null || true
+            fi
             rm -f /tmp/nftables.conf.bak.vps-init
             log_ok "已确认保留规则，自动回滚定时器已取消。"
         else
@@ -5036,7 +5288,13 @@ fw_verify_summary() {
     fi
     has_cmd free && free -h || true
     printf '%b• 监听端口:%b\n' "$C_CYAN" "$C_RESET"
-    has_cmd ss && ss -tulnp || true
+    if has_cmd ss; then
+        ss -tulnp || true
+    elif has_cmd netstat; then
+        netstat -tulnp || true
+    else
+        printf '  (未找到 ss / netstat 命令)\n'
+    fi
     if has_cmd nft; then
         printf '%b• nftables 活动表:%b\n' "$C_CYAN" "$C_RESET"
         nft list tables 2>/dev/null || true
@@ -5163,7 +5421,7 @@ _fw_show_dashboard() {
 
     if _fw_nft_active; then
         local en_state="未知"
-        has_cmd systemctl && en_state="$(systemctl is-enabled nftables 2>/dev/null || echo no)"
+        en_state="$(_fw_nft_enabled_text)"
         nft_state="${C_GREEN}运行中 (开机自启: ${en_state})${C_RESET}"
         drop_cnt="$(nft list chain inet filter input 2>/dev/null | awk '/counter packets .* drop/{s=$3" 包 / "$5" 字节"} END{print (s?s:"0")}')"
         dirty_tables="$(nft list tables 2>/dev/null | grep -v '^table inet filter$' | tr '\n' ' ' || true)"
@@ -5276,6 +5534,14 @@ fw_reset_menu() {
                 nft -c -f /etc/nftables.conf || return 1
                 if has_cmd systemctl; then
                     systemctl enable --now nftables && systemctl reload nftables 2>/dev/null || true
+                elif has_cmd rc-service && [[ -f /etc/init.d/nftables ]]; then
+                    _fw_openrc_sync_nft_conf || true
+                    rc-update add nftables default >/dev/null 2>&1 || true
+                    if rc-service nftables status >/dev/null 2>&1; then
+                        rc-service nftables reload || rc-service nftables restart || return 1
+                    else
+                        rc-service nftables start || return 1
+                    fi
                 else
                     nft -f /etc/nftables.conf
                 fi
@@ -5306,6 +5572,7 @@ fw_reset_menu() {
 
     log_info "正在停止并禁用 nftables，清空防火墙规则..."
     has_cmd systemctl && { systemctl stop nftables 2>/dev/null || true; systemctl disable nftables 2>/dev/null || true; }
+    has_cmd rc-service && { rc-service nftables stop 2>/dev/null || true; rc-update del nftables default 2>/dev/null || true; }
     has_cmd nft && nft flush ruleset 2>/dev/null || true
     cat <<'EOF' > /etc/nftables.conf
 #!/usr/sbin/nft -f
@@ -5386,7 +5653,7 @@ fw_menu() {
                 _fw_tty_read add_note "输入备注（直接回车跳过，多个 IP 将共用该备注）: " || continue
                 local new_arr=() cur_ip cur_ssh_port nip
                 cur_ip="$(_fw_current_ssh_ip)"
-                cur_ssh_port="$(sshd -T 2>/dev/null | awk '/^port /{p=$2} END{print (p?p:"22")}')"
+                cur_ssh_port="$(_ssh_current_ports | awk '{print $1}')"
                 IFS=',' read -ra new_arr <<<"${add_ips}"
                 local abort_add=0
                 for nip in "${new_arr[@]}"; do
@@ -5515,7 +5782,7 @@ fw_menu() {
                 local expr="${prefix}${raw_check}"
                 local cur_ip cur_ssh_port applied=() t cur_p merged_p mrc ports_bak=""
                 cur_ip="$(_fw_current_ssh_ip)"
-                cur_ssh_port="$(sshd -T 2>/dev/null | awk '/^port /{p=$2} END{print (p?p:"22")}')"
+                cur_ssh_port="$(_ssh_current_ports | awk '{print $1}')"
                 [[ -f "${FW_PORTS_FILE}" ]] && { ports_bak="$(mktemp /tmp/vps-ports-bak.XXXXXX)"; cp -p "${FW_PORTS_FILE}" "${ports_bak}"; }
                 for t in "${targets[@]}"; do
                     cur_p="$(_fw_get_ip_ports "${t}")"
@@ -5649,6 +5916,13 @@ fw_menu() {
                     if nft -c -f /etc/nftables.conf; then
                         if has_cmd systemctl; then
                             systemctl reload nftables || systemctl restart nftables || true
+                        elif has_cmd rc-service && [[ -f /etc/init.d/nftables ]]; then
+                            _fw_openrc_sync_nft_conf || true
+                            if rc-service nftables status >/dev/null 2>&1; then
+                                rc-service nftables reload || rc-service nftables restart || true
+                            else
+                                rc-service nftables start || true
+                            fi
                         else
                             nft -f /etc/nftables.conf
                         fi
@@ -5735,6 +6009,12 @@ EOF
 }
 
 fw_cli_legacy() {
+    local _arg
+    for _arg in "$@"; do
+        case "$_arg" in
+            -h|--help) fw_cli_usage; return 0 ;;
+        esac
+    done
     if ! is_root; then
         log_err "请使用 root 权限运行。"
         return 1
@@ -6204,7 +6484,7 @@ _snell_netmode_listen() {
     local m="$1" p="$2"
     if [[ "$m" == "ipv4-only" ]]; then
         printf '0.0.0.0:%s' "$p"
-    elif [[ -s /proc/net/if_inet6 ]]; then
+    elif [[ -r /proc/net/if_inet6 ]] && grep -q . /proc/net/if_inet6 2>/dev/null; then
         printf '0.0.0.0:%s,[::]:%s' "$p" "$p"
     else
         printf '0.0.0.0:%s' "$p"
@@ -6721,12 +7001,14 @@ _snell_find_port_owner() {
     if [[ -z "$proc" && -r "/proc/${pid}/comm" ]]; then
         proc="$(tr -d '\r\n' < "/proc/${pid}/comm" 2>/dev/null || true)"
     fi
-    # 忽略 snell-server 自身
-    [[ "$proc" == "snell-server" ]] && return 1
-
     if [[ -r "/proc/${pid}/cmdline" ]]; then
         cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
     fi
+    # 忽略 snell-server 自身（兼容 Alpine gcompat 下进程名为 ld-linux-x86-6 的场景）
+    if [[ "$proc" == "snell-server" || "$cmd" == *snell-server* ]]; then
+        return 1
+    fi
+
     if has_cmd systemctl; then
         if [[ -r "/proc/${pid}/cgroup" ]]; then
             svc="$(sed -n 's|.*/\([^/]*\.service\)$|\1|p' "/proc/${pid}/cgroup" 2>/dev/null | head -n1)"
@@ -6749,6 +7031,7 @@ _snell_find_port_owner() {
             fi
         done
     fi
+    [[ "$svc" == "snell" || "$svc" == "snell.service" ]] && return 1
 
     SNELL_CONFLICT_PID="$pid"
     SNELL_CONFLICT_PROC="${proc:-unknown}"
@@ -6762,7 +7045,7 @@ _snell_release_port_conflict() {
     _snell_find_port_owner "$tp" || return 0
 
     case "${SNELL_CONFLICT_PROC}:${SNELL_CONFLICT_SVC}" in
-        sshd:*|*:ssh.service|*:sshd.service|*:sshd|*:dropbear.service|*:dropbear)
+        sshd:*|sshd.pam:*|sshd-session*:*|*:ssh.service|*:sshd.service|*:sshd|*:dropbear.service|*:dropbear)
             log_err "安全保护：端口 ${tp} 正被 SSH 服务 (${SNELL_CONFLICT_SVC:-$SNELL_CONFLICT_PROC}) 占用，禁止停用！请为 Snell 更换其他端口。"
             return 1
             ;;
@@ -7251,17 +7534,23 @@ _dispatch_snell_cmd() {
 # ============================================================================
 
 shortcut_status() {
-    local tags=() inst_real=""
-    inst_real="$(readlink -f "$INSTALL_BIN" 2>/dev/null || echo "$INSTALL_BIN")"
+    local tags=() inst_real="" bin_dir="${INSTALL_BIN%/*}" fw_bin="$FW_SHORTCUT_BIN" snell_bin="$SNELL_SHORTCUT_BIN"
     if [[ -x "$INSTALL_BIN" ]]; then
+        inst_real="$(readlink -f "$INSTALL_BIN" 2>/dev/null || echo "$INSTALL_BIN")"
         tags+=("$SHORT_CMD")
     elif has_cmd "$SHORT_CMD"; then
+        local found_bin=""
+        found_bin="$(command -v "$SHORT_CMD" 2>/dev/null || true)"
+        inst_real="$(readlink -f "$found_bin" 2>/dev/null || echo "$found_bin")"
+        bin_dir="${found_bin%/*}"
+        fw_bin="${bin_dir}/fw"
+        snell_bin="${bin_dir}/snell"
         tags+=("$SHORT_CMD")
     fi
-    if [[ -L "$FW_SHORTCUT_BIN" ]] && [[ "$(readlink -f "$FW_SHORTCUT_BIN" 2>/dev/null || true)" == "$inst_real" ]]; then
+    if [[ -n "$inst_real" && -L "$fw_bin" ]] && [[ "$(readlink -f "$fw_bin" 2>/dev/null || true)" == "$inst_real" ]]; then
         tags+=("fw")
     fi
-    if [[ -L "$SNELL_SHORTCUT_BIN" ]] && [[ "$(readlink -f "$SNELL_SHORTCUT_BIN" 2>/dev/null || true)" == "$inst_real" ]]; then
+    if [[ -n "$inst_real" && -L "$snell_bin" ]] && [[ "$(readlink -f "$snell_bin" 2>/dev/null || true)" == "$inst_real" ]]; then
         tags+=("snell")
     fi
     if (( ${#tags[@]} > 0 )); then
@@ -7753,7 +8042,18 @@ _dispatch_fw_cmd() {
             if ! is_root; then log_err "需要 root 权限运行。"; return 1; fi
             if [[ -f /etc/nftables.conf ]]; then
                 nft -c -f /etc/nftables.conf || return 1
-                if has_cmd systemctl; then systemctl reload nftables || systemctl restart nftables; else nft -f /etc/nftables.conf; fi
+                if has_cmd systemctl; then
+                    systemctl reload nftables || systemctl restart nftables
+                elif has_cmd rc-service && [[ -f /etc/init.d/nftables ]]; then
+                    _fw_openrc_sync_nft_conf || true
+                    if rc-service nftables status >/dev/null 2>&1; then
+                        rc-service nftables reload || rc-service nftables restart
+                    else
+                        rc-service nftables start
+                    fi
+                else
+                    nft -f /etc/nftables.conf
+                fi
                 _fw_clean_legacy_iptables
                 log_ok "已重载 /etc/nftables.conf 并清除外部脏表。"
                 nft list tables
