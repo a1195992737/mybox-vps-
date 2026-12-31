@@ -46,7 +46,7 @@ mb self-update
 
 ---
 
-## 功能概览（`v0.9.3`）
+## 功能概览（`v0.10.0`）
 
 > 已在 **Debian / Ubuntu (systemd)** 与 **Alpine Linux (OpenRC)** 上验证通过。
 
@@ -87,6 +87,12 @@ mb self-update
 - **一键部署与全客户端配置输出**：自动下载校验 `snell-server` 并做运行前烟雾测试，输出 **Surge / Clash (Mihomo) / Throne / V2rayN / sing-box** 五种客户端配置，完整支持非交互环境变量（`SB_PORT` / `SB_PSK` / `SB_NAME` / `SB_HOST` / `SB_MODE` / `SB_NETMODE` / `SB_VER` / `SB_NONINTERACTIVE=1`）
 - **日常运维与安全更新**：修改端口 / PSK / 节点名 / 协议模式（`default` / `unshaped` / `unsafe-raw`）、重启、查看日志、内核原子更新（失败自动回滚）、**冲突端口一键接管**（自动识别占用服务如 `sing-box.service`，二次确认停用并重启 Snell，内置防停 `sshd` 保护）、离线卸载（自动清理旧版 `snell.sh` 遗留的 IPv4 优先标记）
 - **IPv6 统一管理**：IPv6 开关统一在「2. 网络管理」操作，避免重复配置与冲突；关闭 IPv6 时自动联动 Snell 仅 IPv4 监听与出口
+
+### 6. Vaultwarden 密码库
+- **状态面板**：实时展示容器健康状态、Vaultwarden 版本、域名与本地端口、公开注册/邀请开关、真实 IP 头、Caddy 反代（自动识别 Cloudflare AOP mTLS）、内存/CPU、已注册用户数、数据库大小、自动备份计划与最近备份概览
+- **一致性热备份**：自动生成独立备份脚本 `/usr/local/bin/vw-backup`，优先 `sqlite3 .backup`（回退容器内置 `backup`）+ `PRAGMA integrity_check` 校验，打包数据库、密钥、附件与配置文件（`chmod 600`）并自动轮转清理旧备份
+- **定时自动备份与恢复**：支持每天/每 12 小时/每周/自定义 cron 周期与保留份数配置（默认每天 `03:30`、保留 14 份），交互式备份恢复（恢复前自动先备份当前状态）
+- **日常运维**：一键切换 `SIGNUPS_ALLOWED` 开关并重建容器、重启容器、查看最近运行日志
 
 ### 其他
 - **9. 安装 / 更新快捷命令 (`mb` / `fw` / `snell`)**
@@ -199,7 +205,7 @@ mb proxy uninstall [--dry-run]                                  # 卸载 Caddy
 
 ```text
 系统管理 | 系统信息 | 更新 | 清理 | 改密码 | root密码 | 改端口 | 主机名 | 时区 | 交换
-网络管理 (bbr) | 网站管理 | 容器 | 反代 | 防火墙 (隐身) | 节点 (snell) | 安装 | 卸载 | 强制重启 (重启) | 版本 | 帮助
+网络管理 (bbr) | 网站管理 | 容器 | 反代 | 防火墙 (隐身) | 节点 (snell) | 密码库 (vw) | 安装 | 卸载 | 强制重启 (重启) | 版本 | 帮助
 ```
 
 ---
