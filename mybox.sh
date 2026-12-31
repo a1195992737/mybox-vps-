@@ -24,7 +24,7 @@ set -u
 
 TOOL_NAME="mybox"
 SHORT_CMD="mb"
-TOOL_VERSION="0.10.0"
+TOOL_VERSION="0.11.0"
 
 # 默认更新源（可通过 MYBOX_URL 环境变量覆盖）
 SCRIPT_REPO="a1195992737/mybox-vps-"
@@ -75,6 +75,9 @@ VW_BACKUP_SCRIPT="${VW_BACKUP_SCRIPT:-/usr/local/bin/vw-backup}"
 VW_BACKUP_LOG="${VW_BACKUP_LOG:-/var/log/vaultwarden-backup.log}"
 VW_BACKUP_KEEP_DEFAULT=14
 VW_BACKUP_CRON_TAG="# mybox-vaultwarden-backup"
+VW_OSS_ENV_FILE="${VW_OSS_ENV_FILE:-${VW_DIR}/oss.env}"
+VW_OSS_CONFIG_FILE="${VW_OSS_CONFIG_FILE:-${VW_DIR}/.ossutilconfig}"
+VW_OSS_ENC_PASS_FILE="${VW_OSS_ENC_PASS_FILE:-${VW_DIR}/.oss-enc-pass}"
 
 # ============================================================================
 # 公共工具层（配色、日志、系统检测、格式换算、HTTP 请求）
@@ -7726,6 +7729,9 @@ VW_COMPOSE_FILE="${VW_COMPOSE_FILE}"
 VW_CONTAINER="${VW_CONTAINER}"
 VW_BACKUP_DIR="${VW_BACKUP_DIR}"
 VW_BACKUP_LOG="${VW_BACKUP_LOG}"
+VW_OSS_ENV_FILE="${VW_OSS_ENV_FILE}"
+VW_OSS_CONFIG_FILE="${VW_OSS_CONFIG_FILE}"
+VW_OSS_ENC_PASS_FILE="${VW_OSS_ENC_PASS_FILE}"
 KEEP=${VW_BACKUP_KEEP_DEFAULT}
 
 while (( \$# > 0 )); do
@@ -7819,6 +7825,59 @@ if [[ -n "\$OLD_LIST" ]]; then
         [[ -n "\$f" ]] && rm -f "\$f" && log "INFO: 已清理旧备份 -> \$(basename "\$f")"
     done <<< "\$OLD_LIST"
 fi
+
+# 5. 可选：通过 ossutil 同步到阿里云 OSS（失败仅记录警告，不影响本地备份）
+VW_OSS_ENV_FILE="${VW_OSS_ENV_FILE}"
+VW_OSS_CONFIG_FILE="${VW_OSS_CONFIG_FILE}"
+VW_OSS_ENC_PASS_FILE="${VW_OSS_ENC_PASS_FILE}"
+if [[ -f "\$VW_OSS_ENV_FILE" ]]; then
+    OSS_ENABLED=""
+    OSS_BUCKET=""
+    OSS_PREFIX=""
+    OSS_ENCRYPT=""
+    OSS_CONFIG="\$VW_OSS_CONFIG_FILE"
+    # shellcheck disable=SC1090
+    source "\$VW_OSS_ENV_FILE"
+    if [[ "\$OSS_ENABLED" == "true" && -n "\$OSS_BUCKET" ]]; then
+        if ! command -v ossutil >/dev/null 2>&1; then
+            log "WARN: OSS 同步已启用但未找到 ossutil，请先安装。"
+        elif [[ ! -f "\$OSS_CONFIG" ]]; then
+            log "WARN: OSS 配置文件不存在: \$OSS_CONFIG"
+        else
+            UPLOAD_FILE="\$OUT"
+            UPLOAD_NAME="\$(basename "\$OUT")"
+            ENC_TMP=""
+            if [[ "\$OSS_ENCRYPT" == "true" ]]; then
+                if [[ ! -s "\$VW_OSS_ENC_PASS_FILE" ]]; then
+                    log "WARN: OSS 已开启加密但缺少密钥文件: \$VW_OSS_ENC_PASS_FILE，已跳过上传。"
+                    UPLOAD_FILE=""
+                elif ! command -v openssl >/dev/null 2>&1; then
+                    log "WARN: OSS 已开启加密但未找到 openssl，已跳过上传。"
+                    UPLOAD_FILE=""
+                else
+                    ENC_TMP="\$STAGE/\${UPLOAD_NAME}.enc"
+                    if openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -pass "file:\$VW_OSS_ENC_PASS_FILE" -in "\$OUT" -out "\$ENC_TMP"; then
+                        UPLOAD_FILE="\$ENC_TMP"
+                        UPLOAD_NAME="\${UPLOAD_NAME}.enc"
+                    else
+                        log "WARN: OSS 上传前加密失败，已跳过上传。"
+                        UPLOAD_FILE=""
+                    fi
+                fi
+            fi
+            if [[ -n "\$UPLOAD_FILE" ]]; then
+                CLEAN_PREFIX="\${OSS_PREFIX#/}"
+                [[ -n "\$CLEAN_PREFIX" && "\$CLEAN_PREFIX" != */ ]] && CLEAN_PREFIX="\${CLEAN_PREFIX}/"
+                OSS_DEST="oss://\${OSS_BUCKET}/\${CLEAN_PREFIX}\${UPLOAD_NAME}"
+                if ossutil -c "\$OSS_CONFIG" cp -f "\$UPLOAD_FILE" "\$OSS_DEST" >/dev/null 2>&1; then
+                    log "OK: OSS 上传成功 -> \$OSS_DEST"
+                else
+                    log "WARN: OSS 上传失败 -> \$OSS_DEST（本地备份已保留）"
+                fi
+            fi
+        fi
+    fi
+fi
 EOF
     chmod 700 "$VW_BACKUP_SCRIPT"
     log_ok "已生成备份脚本: ${VW_BACKUP_SCRIPT}"
@@ -7872,6 +7931,7 @@ _vw_show_dashboard() {
         printf '  数据统计  : 用户数 %b%s%b    数据库 %s    数据目录 %s\n' "$C_BOLD" "$(_vw_user_count)" "$C_RESET" "$(_vw_db_size)" "$(_vw_data_size)"
         printf '  自动备份  : %b\n' "$(_vw_cron_summary)"
         printf '  备份概览  : %b\n' "$(_vw_backup_summary)"
+        printf '  OSS 同步  : %b\n' "$(_vw_oss_summary)"
     else
         printf '  提示      : 未检测到 %s 或 %s 容器\n' "$VW_DIR" "$VW_CONTAINER"
     fi
@@ -8119,6 +8179,275 @@ vw_logs() {
     docker logs --tail="$n" "$VW_CONTAINER" 2>&1 || log_err "读取容器日志失败。"
 }
 
+_vw_oss_get() {
+    local key="$1" val=""
+    [[ -r "$VW_OSS_ENV_FILE" ]] || return 1
+    val=$(awk -v k="$key" '
+        index($0, k "=") == 1 {
+            sub(/^[^=]*=/, "")
+            sub(/\r$/, "")
+            print
+            exit
+        }' "$VW_OSS_ENV_FILE" 2>/dev/null || true)
+    if [[ "$val" =~ ^\"(.*)\"$ ]]; then
+        val="${BASH_REMATCH[1]}"
+    elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
+        val="${BASH_REMATCH[1]}"
+    fi
+    printf '%s' "$val"
+}
+
+_vw_oss_summary() {
+    if [[ ! -f "$VW_OSS_ENV_FILE" ]]; then
+        printf '%b未配置%b（选 9 配置阿里云 OSS）' "$C_GRAY" "$C_RESET"
+        return 0
+    fi
+    local en="" bk="" pf="" enc=""
+    en="$(_vw_oss_get OSS_ENABLED 2>/dev/null || true)"
+    bk="$(_vw_oss_get OSS_BUCKET 2>/dev/null || true)"
+    pf="$(_vw_oss_get OSS_PREFIX 2>/dev/null || true)"
+    enc="$(_vw_oss_get OSS_ENCRYPT 2>/dev/null || true)"
+    pf="${pf#/}"
+    [[ -n "$pf" && "$pf" != */ ]] && pf="${pf}/"
+    local enc_tag=""
+    [[ "$enc" == "true" ]] && enc_tag=" · AES-256 加密"
+    if [[ "$en" == "true" && -n "$bk" ]]; then
+        printf '%b已启用%b (oss://%s/%s%s)' "$C_GREEN" "$C_RESET" "$bk" "$pf" "$enc_tag"
+    elif [[ -n "$bk" ]]; then
+        printf '%b已暂停%b (oss://%s/%s%s)' "$C_YELLOW" "$C_RESET" "$bk" "$pf" "$enc_tag"
+    else
+        printf '%b未完成配置%b' "$C_YELLOW" "$C_RESET"
+    fi
+}
+
+_vw_oss_install_tool() {
+    is_root || { log_err "安装 ossutil 需要 root 权限。"; return 1; }
+    if ! has_cmd unzip && ! has_cmd 7z; then
+        log_info "正在补装 unzip..."
+        if has_cmd apt-get; then
+            DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1 || true
+            DEBIAN_FRONTEND=noninteractive apt-get install -y unzip >/dev/null
+        elif has_cmd apk; then
+            apk add --no-cache unzip >/dev/null
+        elif has_cmd dnf; then
+            dnf install -y unzip >/dev/null
+        elif has_cmd yum; then
+            yum install -y unzip >/dev/null
+        fi
+    fi
+    log_info "正在通过阿里云官方脚本安装 ossutil..."
+    if has_cmd curl; then
+        curl -fsSL https://gosspublic.alicdn.com/ossutil/install.sh | bash
+    elif has_cmd wget; then
+        wget -qO- https://gosspublic.alicdn.com/ossutil/install.sh | bash
+    else
+        log_err "未找到 curl 或 wget。"
+        return 1
+    fi
+    if has_cmd ossutil; then
+        log_ok "ossutil 已就绪: $(ossutil -v 2>/dev/null || command -v ossutil)"
+    else
+        log_err "ossutil 安装未成功。"
+        return 1
+    fi
+}
+
+_vw_oss_configure() {
+    is_root || { log_err "配置 OSS 需要 root 权限。"; return 1; }
+    has_cmd ossutil || _vw_oss_install_tool || return 1
+
+    print_section "配置阿里云 OSS 异地备份 (ossutil)"
+    log_info "强烈建议使用最小权限 RAM 子账号（仅授权目标 Bucket/目录写入与列举）。"
+    log_info "提示: 可在 OSS 控制台配置生命周期规则（如 30/90 天自动过期），无需给删除权限。"
+    print_line "-" 56
+
+    local cur_bk="" cur_ep="" cur_pf="" cur_enc=""
+    cur_bk="$(_vw_oss_get OSS_BUCKET 2>/dev/null || true)"
+    cur_ep="$(_vw_oss_get OSS_ENDPOINT 2>/dev/null || echo 'oss-cn-hongkong.aliyuncs.com')"
+    cur_pf="$(_vw_oss_get OSS_PREFIX 2>/dev/null || echo 'vaultwarden/')"
+    cur_enc="$(_vw_oss_get OSS_ENCRYPT 2>/dev/null || echo 'true')"
+
+    local bk="" ep="" pf="" ak="" sk="" enc_ans="" enc_val="false" enc_pw="" enc_pw2=""
+    if ! _fw_tty_read bk "Bucket 名称${cur_bk:+ (当前: ${cur_bk})}: "; then return 0; fi
+    bk="$(_sys_trim "$bk")"; bk="${bk:-$cur_bk}"
+    [[ -n "$bk" ]] || { log_err "Bucket 名称不能为空。"; return 1; }
+
+    if ! _fw_tty_read ep "地域 Endpoint (默认: ${cur_ep}): "; then return 0; fi
+    ep="$(_sys_trim "$ep")"; ep="${ep:-$cur_ep}"
+    ep="${ep#https://}"; ep="${ep#http://}"; ep="${ep%%/*}"
+    [[ -n "$ep" ]] || { log_err "Endpoint 不能为空。"; return 1; }
+
+    if ! _fw_tty_read pf "Bucket 内目录前缀 (默认: ${cur_pf}): "; then return 0; fi
+    pf="$(_sys_trim "$pf")"; pf="${pf:-$cur_pf}"
+    pf="${pf#/}"
+    [[ -n "$pf" && "$pf" != */ ]] && pf="${pf}/"
+
+    if ! _fw_tty_read ak "RAM AccessKey ID: "; then return 0; fi
+    ak="$(_sys_trim "$ak")"
+    [[ -n "$ak" ]] || { log_err "AccessKey ID 不能为空。"; return 1; }
+
+    printf 'RAM AccessKey Secret（输入不回显）: '
+    IFS= read -r -s sk < /dev/tty || { printf '\n'; return 0; }
+    printf '\n'
+    sk="$(_sys_trim "$sk")"
+    [[ -n "$sk" ]] || { log_err "AccessKey Secret 不能为空。"; return 1; }
+
+    if ! _fw_tty_read enc_ans "上传前使用 AES-256-PBKDF2 加密备份包？(Y/n): "; then return 0; fi
+    enc_ans="$(_sys_trim "$enc_ans")"
+    if [[ ! "$enc_ans" =~ ^[nN]$ ]]; then
+        enc_val="true"
+        printf '设置加密密码（留空则保留现有密钥文件，不回显）: '
+        IFS= read -r -s enc_pw < /dev/tty || { printf '\n'; return 0; }
+        printf '\n'
+        if [[ -n "$enc_pw" ]]; then
+            printf '再次确认加密密码: '
+            IFS= read -r -s enc_pw2 < /dev/tty || { printf '\n'; return 0; }
+            printf '\n'
+            if [[ "$enc_pw" != "$enc_pw2" ]]; then
+                log_err "两次输入的加密密码不一致，已取消。"
+                return 1
+            fi
+            mkdir -p "$VW_DIR"
+            printf '%s' "$enc_pw" > "$VW_OSS_ENC_PASS_FILE"
+            chmod 600 "$VW_OSS_ENC_PASS_FILE"
+            log_ok "已保存加密密钥至 ${VW_OSS_ENC_PASS_FILE}（权限 600，请另外离线牢记该密码！）。"
+        elif [[ ! -s "$VW_OSS_ENC_PASS_FILE" ]]; then
+            log_err "未找到已有加密密钥文件，请设置加密密码。"
+            return 1
+        fi
+    fi
+
+    mkdir -p "$VW_DIR"
+    cat > "$VW_OSS_CONFIG_FILE" <<EOF
+[Credentials]
+language=CH
+endpoint=${ep}
+accessKeyID=${ak}
+accessKeySecret=${sk}
+EOF
+    chmod 600 "$VW_OSS_CONFIG_FILE"
+
+    cat > "$VW_OSS_ENV_FILE" <<EOF
+OSS_ENABLED=true
+OSS_BUCKET=${bk}
+OSS_ENDPOINT=${ep}
+OSS_PREFIX=${pf}
+OSS_ENCRYPT=${enc_val}
+OSS_CONFIG=${VW_OSS_CONFIG_FILE}
+EOF
+    chmod 600 "$VW_OSS_ENV_FILE"
+
+    _vw_write_backup_script || return 1
+    log_ok "阿里云 OSS 同步配置已保存（权限 600）。"
+    if [[ "$enc_val" == "true" ]]; then
+        log_info "解密命令备忘: openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in 备份.tar.gz.enc -out 备份.tar.gz"
+    fi
+    vw_oss_test_upload
+}
+
+vw_oss_test_upload() {
+    is_root || { log_err "需要 root 权限。"; return 1; }
+    has_cmd ossutil || { log_err "未安装 ossutil。"; return 1; }
+    [[ -f "$VW_OSS_ENV_FILE" && -f "$VW_OSS_CONFIG_FILE" ]] || { log_err "尚未配置阿里云 OSS。"; return 1; }
+
+    local bk="" pf="" enc="" latest="" up_file="" up_name="" tmp_enc="" dest=""
+    bk="$(_vw_oss_get OSS_BUCKET 2>/dev/null || true)"
+    pf="$(_vw_oss_get OSS_PREFIX 2>/dev/null || true)"
+    enc="$(_vw_oss_get OSS_ENCRYPT 2>/dev/null || true)"
+    pf="${pf#/}"
+    [[ -n "$pf" && "$pf" != */ ]] && pf="${pf}/"
+
+    latest=$(find "$VW_BACKUP_DIR" -maxdepth 1 -type f -name 'vw-backup-*.tar.gz' 2>/dev/null | sort -r | head -n1 || true)
+    if [[ -z "$latest" ]]; then
+        log_info "本地暂无备份，先执行一次完整备份..."
+        vw_backup_now
+        return $?
+    fi
+
+    up_file="$latest"
+    up_name="${latest##*/}"
+    if [[ "$enc" == "true" ]]; then
+        if [[ ! -s "$VW_OSS_ENC_PASS_FILE" ]]; then
+            log_err "缺少加密密钥文件: ${VW_OSS_ENC_PASS_FILE}"
+            return 1
+        fi
+        tmp_enc="$(mktemp /tmp/vw-oss-enc.XXXXXX.enc)"
+        trap 'rm -f "$tmp_enc"' RETURN
+        openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -pass "file:${VW_OSS_ENC_PASS_FILE}" -in "$latest" -out "$tmp_enc" || {
+            log_err "加密失败。"
+            return 1
+        }
+        up_file="$tmp_enc"
+        up_name="${up_name}.enc"
+    fi
+
+    dest="oss://${bk}/${pf}${up_name}"
+    log_info "正在测试上传到 ${dest} ..."
+    if ossutil -c "$VW_OSS_CONFIG_FILE" cp -f "$up_file" "$dest"; then
+        log_ok "OSS 测试上传成功 -> ${dest}"
+    else
+        log_err "OSS 上传失败，请检查 Endpoint、Bucket 名称、RAM AK/SK 与权限。"
+        return 1
+    fi
+}
+
+vw_oss_list() {
+    has_cmd ossutil || { log_err "未安装 ossutil。"; return 1; }
+    [[ -f "$VW_OSS_ENV_FILE" && -f "$VW_OSS_CONFIG_FILE" ]] || { log_err "尚未配置阿里云 OSS。"; return 1; }
+    local bk="" pf=""
+    bk="$(_vw_oss_get OSS_BUCKET 2>/dev/null || true)"
+    pf="$(_vw_oss_get OSS_PREFIX 2>/dev/null || true)"
+    pf="${pf#/}"
+    [[ -n "$pf" && "$pf" != */ ]] && pf="${pf}/"
+    print_section "OSS 远端备份列表 (oss://${bk}/${pf})"
+    ossutil -c "$VW_OSS_CONFIG_FILE" ls "oss://${bk}/${pf}" || log_err "列举 OSS 对象失败。"
+}
+
+vw_oss_toggle() {
+    is_root || { log_err "需要 root 权限。"; return 1; }
+    [[ -f "$VW_OSS_ENV_FILE" ]] || { log_err "尚未配置阿里云 OSS，请先选择配置。"; return 1; }
+    local cur="" next=""
+    cur="$(_vw_oss_get OSS_ENABLED 2>/dev/null || true)"
+    if [[ "$cur" == "true" ]]; then next="false"; else next="true"; fi
+    if grep -q '^OSS_ENABLED=' "$VW_OSS_ENV_FILE"; then
+        sed -i "s/^OSS_ENABLED=.*/OSS_ENABLED=${next}/" "$VW_OSS_ENV_FILE"
+    else
+        printf '\nOSS_ENABLED=%s\n' "$next" >> "$VW_OSS_ENV_FILE"
+    fi
+    _vw_write_backup_script >/dev/null || true
+    log_ok "OSS 自动同步已切换为: ${next}"
+}
+
+vw_oss_menu() {
+    local ch=""
+    while true; do
+        [[ -t 1 ]] && clear 2>/dev/null || true
+        print_section "阿里云 OSS 异地备份 (ossutil)"
+        printf '  ossutil   : %s\n' "$(has_cmd ossutil && (ossutil -v 2>/dev/null || echo 已安装) || echo 未安装)"
+        printf '  同步状态  : %b\n' "$(_vw_oss_summary)"
+        printf '  配置文件  : %s\n' "$VW_OSS_ENV_FILE"
+        print_line "-" 56
+        printf '  %b1.%b  配置 / 修改 OSS 参数（Bucket / Endpoint / RAM AK/SK / 加密）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b2.%b  测试连接并立即上传最新备份\n' "$C_CYAN" "$C_RESET"
+        printf '  %b3.%b  开启 / 暂停 OSS 自动同步\n' "$C_CYAN" "$C_RESET"
+        printf '  %b4.%b  查看 OSS 远端备份列表\n' "$C_CYAN" "$C_RESET"
+        printf '  %b5.%b  安装 / 更新 ossutil\n' "$C_CYAN" "$C_RESET"
+        printf '  %b0.%b  返回\n' "$C_CYAN" "$C_RESET"
+        print_line "-" 56
+        if ! _fw_tty_read ch "请输入选项编号并回车: "; then return 0; fi
+        ch="$(_sys_trim "$ch")"
+        case "$ch" in
+            1) _vw_oss_configure; press_enter ;;
+            2) vw_oss_test_upload; press_enter ;;
+            3) vw_oss_toggle; press_enter ;;
+            4) vw_oss_list; press_enter ;;
+            5) _vw_oss_install_tool; press_enter ;;
+            0|q|Q|"") return 0 ;;
+            *) log_warn "无效选项: $ch"; sleep 1 ;;
+        esac
+    done
+}
+
 vw_menu() {
     local standalone="${1:-}" ch=""
     while true; do
@@ -8132,6 +8461,7 @@ vw_menu() {
         printf '  %b6.%b  切换公开注册开关（SIGNUPS_ALLOWED）\n' "$C_CYAN" "$C_RESET"
         printf '  %b7.%b  重启 Vaultwarden 容器\n' "$C_CYAN" "$C_RESET"
         printf '  %b8.%b  查看运行日志（最近 50 行）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b9.%b  阿里云 OSS 异地备份（ossutil / 加密 / 测试）\n' "$C_CYAN" "$C_RESET"
         print_line "-" 60
         if [[ "$standalone" == "standalone" ]]; then
             printf '  %bm.%b  切换到 mybox 完整主菜单\n' "$C_CYAN" "$C_RESET"
@@ -8155,6 +8485,7 @@ vw_menu() {
             6) vw_toggle_signups; press_enter ;;
             7) vw_restart; press_enter ;;
             8) vw_logs 50; press_enter ;;
+            9) vw_oss_menu ;;
             m|M)
                 if [[ "$standalone" == "standalone" ]]; then
                     main_menu
@@ -8183,6 +8514,9 @@ Vaultwarden 密码库状态与自动备份管理
   mb vw toggle-signups          切换 SIGNUPS_ALLOWED 开关并重建容器
   mb vw restart                 重启 Vaultwarden 容器
   mb vw log [n]                 查看最近 n 行日志（默认 50）
+  mb vw oss                     阿里云 OSS 异地备份管理菜单
+  mb vw oss-test                测试上传最新备份到 OSS
+  mb vw oss-list                查看 OSS 远端备份列表
 EOF
 }
 
@@ -8216,6 +8550,9 @@ _dispatch_vw_cmd() {
         toggle-signups)    vw_toggle_signups ;;
         restart|重启)      vw_restart ;;
         log|logs|日志)     vw_logs "${1:-50}" ;;
+        oss|OSS)           vw_oss_menu ;;
+        oss-test)          vw_oss_test_upload ;;
+        oss-list)          vw_oss_list ;;
         help|-h|--help)    vw_cli_usage ;;
         *)
             log_err "未知 vw 子命令: ${vsub}"
