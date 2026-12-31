@@ -14,6 +14,7 @@
 #   mb net                  网络管理（内核/BBR+FQ/删除内核/IPv6/DNS/防火墙）
 #   mb fw                   隐身防火墙与一键初始化面板（兼容原 fw / vps-init）
 #   mb snell                Snell v6 代理节点管理面板（兼容原 snell 命令）
+#   mb vw                   Vaultwarden 密码库状态与自动备份面板
 #   mb install [URL]        安装/更新快捷命令 (mb / fw / snell，自动无缝迁移旧版脚本)
 #   mb self-update [URL]    从 GitHub 更新脚本自身
 #   mb uninstall            卸载快捷命令
@@ -23,7 +24,7 @@ set -u
 
 TOOL_NAME="mybox"
 SHORT_CMD="mb"
-TOOL_VERSION="0.9.3"
+TOOL_VERSION="0.10.0"
 
 # 默认更新源（可通过 MYBOX_URL 环境变量覆盖）
 SCRIPT_REPO="a1195992737/mybox-vps-"
@@ -62,6 +63,18 @@ SNELL_GAI_BAK="${SNELL_DIR}/gai.conf.bak"
 SNELL_GAI_MARK="${SNELL_DIR}/.gai.managed"
 SNELL_V6_SYSCTL_FILE="/etc/sysctl.d/99-snell-ipv4.conf"
 SNELL_V6_MARK="${SNELL_DIR}/.v6sysctl.managed"
+
+# Vaultwarden 密码库状态与自动备份路径
+VW_DIR="${VW_DIR:-/opt/vaultwarden}"
+VW_DATA_DIR="${VW_DATA_DIR:-${VW_DIR}/vw-data}"
+VW_ENV_FILE="${VW_ENV_FILE:-${VW_DIR}/vaultwarden.env}"
+VW_COMPOSE_FILE="${VW_COMPOSE_FILE:-${VW_DIR}/docker-compose.yml}"
+VW_CONTAINER="${VW_CONTAINER:-vaultwarden}"
+VW_BACKUP_DIR="${VW_BACKUP_DIR:-${VW_DIR}/backups}"
+VW_BACKUP_SCRIPT="${VW_BACKUP_SCRIPT:-/usr/local/bin/vw-backup}"
+VW_BACKUP_LOG="${VW_BACKUP_LOG:-/var/log/vaultwarden-backup.log}"
+VW_BACKUP_KEEP_DEFAULT=14
+VW_BACKUP_CRON_TAG="# mybox-vaultwarden-backup"
 
 # ============================================================================
 # 公共工具层（配色、日志、系统检测、格式换算、HTTP 请求）
@@ -468,6 +481,15 @@ _sysinfo_services() {
             snell_st="${C_YELLOW}未运行${C_RESET}"
         fi
         print_kv "Snell v6:" "${snell_st}${snell_p:+ (TCP ${snell_p})}"
+    fi
+
+    if has_cmd docker && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$VW_CONTAINER"; then
+        local vw_st="${C_YELLOW}未运行${C_RESET}" vw_dom=""
+        if _vw_is_running; then
+            vw_st="${C_GREEN}运行中${C_RESET}"
+        fi
+        vw_dom="$(_vw_get_env DOMAIN 2>/dev/null || true)"
+        print_kv "Vaultwarden:" "${vw_st}${vw_dom:+ (${vw_dom})}"
     fi
 }
 
@@ -7530,6 +7552,680 @@ _dispatch_snell_cmd() {
 }
 
 # ============================================================================
+# 6. Vaultwarden 密码库状态与自动备份管理
+# ============================================================================
+
+_vw_env_file() {
+    if [[ -f "$VW_ENV_FILE" ]]; then
+        printf '%s' "$VW_ENV_FILE"
+    elif [[ -f "${VW_DIR}/.env" ]]; then
+        printf '%s' "${VW_DIR}/.env"
+    fi
+}
+
+_vw_get_env() {
+    local key="$1" ef="" val=""
+    ef="$(_vw_env_file)"
+    [[ -n "$ef" && -r "$ef" ]] || return 1
+    val=$(awk -v k="$key" '
+        index($0, k "=") == 1 {
+            sub(/^[^=]*=/, "")
+            sub(/\r$/, "")
+            print
+            exit
+        }' "$ef" 2>/dev/null || true)
+    # 去除首尾包裹引号
+    if [[ "$val" =~ ^\"(.*)\"$ ]]; then
+        val="${BASH_REMATCH[1]}"
+    elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
+        val="${BASH_REMATCH[1]}"
+    fi
+    printf '%s' "$val"
+}
+
+_vw_container_exists() {
+    has_cmd docker || return 1
+    docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$VW_CONTAINER"
+}
+
+_vw_is_installed() {
+    _vw_container_exists || [[ -f "$VW_COMPOSE_FILE" ]] || [[ -d "$VW_DATA_DIR" ]]
+}
+
+_vw_is_running() {
+    has_cmd docker || return 1
+    [[ "$(docker inspect -f '{{.State.Running}}' "$VW_CONTAINER" 2>/dev/null || echo false)" == "true" ]]
+}
+
+_vw_container_health() {
+    has_cmd docker || { printf 'no-docker'; return 0; }
+    if ! _vw_container_exists; then
+        printf 'missing'
+        return 0
+    fi
+    if ! _vw_is_running; then
+        printf 'stopped'
+        return 0
+    fi
+    local h=""
+    h="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}running{{end}}' "$VW_CONTAINER" 2>/dev/null || echo running)"
+    printf '%s' "$h"
+}
+
+_vw_version() {
+    _vw_is_running || return 1
+    docker exec "$VW_CONTAINER" /vaultwarden --version 2>/dev/null | head -n1 | awk '{print $2}'
+}
+
+_vw_local_port() {
+    local p=""
+    if _vw_is_running; then
+        p=$(docker port "$VW_CONTAINER" 80/tcp 2>/dev/null | head -n1 || true)
+    fi
+    if [[ -z "$p" && -r "$VW_COMPOSE_FILE" ]]; then
+        p=$(awk '/:80"?$/{gsub(/["'\'' -]/,""); sub(/:80$/,""); print; exit}' "$VW_COMPOSE_FILE" 2>/dev/null || true)
+    fi
+    printf '%s' "${p:-未知}"
+}
+
+_vw_user_count() {
+    local db="${VW_DATA_DIR}/db.sqlite3"
+    [[ -r "$db" ]] || { printf '未知'; return 0; }
+    if has_cmd sqlite3; then
+        sqlite3 -readonly "$db" "SELECT COUNT(*) FROM users;" 2>/dev/null \
+            || sqlite3 "$db" "SELECT COUNT(*) FROM users;" 2>/dev/null \
+            || printf '未知'
+    else
+        printf '需 sqlite3'
+    fi
+}
+
+_vw_db_size() {
+    local db="${VW_DATA_DIR}/db.sqlite3"
+    [[ -f "$db" ]] || { printf '无'; return 0; }
+    local sz=0
+    sz=$(stat -c '%s' "$db" 2>/dev/null || wc -c < "$db" 2>/dev/null || echo 0)
+    human_bytes "$sz"
+}
+
+_vw_data_size() {
+    [[ -d "$VW_DATA_DIR" ]] || { printf '无'; return 0; }
+    du -sh "$VW_DATA_DIR" 2>/dev/null | awk '{print $1}'
+}
+
+_vw_caddy_info() {
+    local dom="${1:-}" host="" cf=""
+    [[ -n "$dom" ]] || { printf '未配置域名'; return 0; }
+    host="${dom#https://}"
+    host="${host#http://}"
+    host="${host%%/*}"
+    cf="/etc/caddy/conf.d/${host}.caddy"
+    if [[ ! -f "$cf" ]]; then
+        printf '未找到 Caddy 配置 (%s)' "$host"
+        return 0
+    fi
+    if grep -q 'client_auth' "$cf" 2>/dev/null; then
+        printf '%b已配置%b (%s · %bAOP mTLS%b)' "$C_GREEN" "$C_RESET" "$host" "$C_GREEN" "$C_RESET"
+    else
+        printf '%b已配置%b (%s)' "$C_GREEN" "$C_RESET" "$host"
+    fi
+}
+
+_vw_cron_line() {
+    has_cmd crontab || return 1
+    crontab -l 2>/dev/null | grep -F "$VW_BACKUP_CRON_TAG" | head -n1 || true
+}
+
+_vw_cron_summary() {
+    local line="" sched="" keep=""
+    line="$(_vw_cron_line || true)"
+    if [[ -z "$line" ]]; then
+        printf '%b未启用%b' "$C_YELLOW" "$C_RESET"
+        return 0
+    fi
+    sched=$(printf '%s' "$line" | awk '{print $1,$2,$3,$4,$5}')
+    keep=$(printf '%s' "$line" | sed -n 's/.*--keep[= ]\([0-9]*\).*/\1/p' | head -n1)
+    printf '%b已启用%b (cron: %s · 保留 %s 份)' "$C_GREEN" "$C_RESET" "$sched" "${keep:-$VW_BACKUP_KEEP_DEFAULT}"
+}
+
+_vw_backup_summary() {
+    if [[ ! -d "$VW_BACKUP_DIR" ]]; then
+        printf '暂无备份 (%s)' "$VW_BACKUP_DIR"
+        return 0
+    fi
+    local files=() count=0 latest="" latest_name="" latest_size="" total_sz=""
+    mapfile -t files < <(find "$VW_BACKUP_DIR" -maxdepth 1 -type f -name 'vw-backup-*.tar.gz' 2>/dev/null | sort -r)
+    count=${#files[@]}
+    if (( count == 0 )); then
+        printf '暂无备份 (%s)' "$VW_BACKUP_DIR"
+        return 0
+    fi
+    latest="${files[0]}"
+    latest_name="${latest##*/}"
+    latest_size=$(human_bytes "$(stat -c '%s' "$latest" 2>/dev/null || echo 0)")
+    total_sz=$(du -sh "$VW_BACKUP_DIR" 2>/dev/null | awk '{print $1}')
+    printf '%b%d 份%b (共 %s)  最新: %s (%s)' "$C_GREEN" "$count" "$C_RESET" "$total_sz" "$latest_name" "$latest_size"
+}
+
+_vw_write_backup_script() {
+    is_root || { log_err "需要 root 权限写入备份脚本。"; return 1; }
+    local script_dir="${VW_BACKUP_SCRIPT%/*}"
+    mkdir -p "$script_dir" "$VW_BACKUP_DIR" || return 1
+    chmod 700 "$VW_BACKUP_DIR" 2>/dev/null || true
+
+    cat > "$VW_BACKUP_SCRIPT" <<EOF
+#!/usr/bin/env bash
+# 由 mybox 自动生成的 Vaultwarden 一致性热备份脚本
+set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+VW_DIR="${VW_DIR}"
+VW_DATA_DIR="${VW_DATA_DIR}"
+VW_ENV_FILE="${VW_ENV_FILE}"
+VW_COMPOSE_FILE="${VW_COMPOSE_FILE}"
+VW_CONTAINER="${VW_CONTAINER}"
+VW_BACKUP_DIR="${VW_BACKUP_DIR}"
+VW_BACKUP_LOG="${VW_BACKUP_LOG}"
+KEEP=${VW_BACKUP_KEEP_DEFAULT}
+
+while (( \$# > 0 )); do
+    case "\$1" in
+        --keep)    KEEP="\${2:-${VW_BACKUP_KEEP_DEFAULT}}"; shift 2 ;;
+        --keep=*)  KEEP="\${1#*=}"; shift ;;
+        *)         shift ;;
+    esac
+done
+[[ "\$KEEP" =~ ^[0-9]+$ ]] && (( KEEP >= 1 )) || KEEP=${VW_BACKUP_KEEP_DEFAULT}
+
+log() {
+    local msg="[\$(date '+%Y-%m-%d %H:%M:%S')] \$*"
+    printf '%s\n' "\$msg"
+    if [[ -n "\$VW_BACKUP_LOG" ]]; then
+        mkdir -p "\$(dirname "\$VW_BACKUP_LOG")" 2>/dev/null || true
+        printf '%s\n' "\$msg" >> "\$VW_BACKUP_LOG" 2>/dev/null || true
+    fi
+}
+
+# 日志超过 1 MiB 时保留最近 300 行
+if [[ -f "\$VW_BACKUP_LOG" ]]; then
+    lsz=\$(stat -c '%s' "\$VW_BACKUP_LOG" 2>/dev/null || echo 0)
+    if (( lsz > 1048576 )); then
+        tmp_log="\$(mktemp)"
+        tail -n 300 "\$VW_BACKUP_LOG" > "\$tmp_log" && mv -f "\$tmp_log" "\$VW_BACKUP_LOG" || rm -f "\$tmp_log"
+    fi
+fi
+
+mkdir -p "\$VW_BACKUP_DIR"
+chmod 700 "\$VW_BACKUP_DIR"
+
+if [[ ! -d "\$VW_DATA_DIR" ]]; then
+    log "ERR: 数据目录不存在: \$VW_DATA_DIR"
+    exit 1
+fi
+
+STAGE="\$(mktemp -d /tmp/vw-backup.XXXXXX)"
+trap 'rm -rf "\$STAGE"' EXIT
+mkdir -p "\$STAGE/vw-data" "\$STAGE/config"
+
+# 1. SQLite 热备份（保证事务一致性，不停机）
+if [[ -f "\$VW_DATA_DIR/db.sqlite3" ]]; then
+    if command -v sqlite3 >/dev/null 2>&1; then
+        sqlite3 "\$VW_DATA_DIR/db.sqlite3" ".backup '\$STAGE/vw-data/db.sqlite3'"
+        CHECK="\$(sqlite3 "\$STAGE/vw-data/db.sqlite3" "PRAGMA integrity_check;" 2>/dev/null || echo failed)"
+        if [[ "\$CHECK" != "ok" ]]; then
+            log "ERR: SQLite 备份完整性校验失败: \$CHECK"
+            exit 1
+        fi
+    elif command -v docker >/dev/null 2>&1 && docker exec "\$VW_CONTAINER" /vaultwarden backup >/dev/null 2>&1; then
+        LATEST_VW_DB="\$(ls -1t "\$VW_DATA_DIR"/db_*.sqlite3 2>/dev/null | head -n1 || true)"
+        if [[ -z "\$LATEST_VW_DB" ]]; then
+            log "ERR: vaultwarden backup 未生成备份文件"
+            exit 1
+        fi
+        mv -f "\$LATEST_VW_DB" "\$STAGE/vw-data/db.sqlite3"
+    else
+        log "ERR: 未找到 sqlite3 且无法调用容器内置 backup"
+        exit 1
+    fi
+fi
+
+# 2. 复制密钥、附件、配置等必要文件（跳过 icon_cache / tmp）
+for item in rsa_key.pem rsa_key.pub.pem config.json attachments sends; do
+    if [[ -e "\$VW_DATA_DIR/\$item" ]]; then
+        cp -a "\$VW_DATA_DIR/\$item" "\$STAGE/vw-data/"
+    fi
+done
+
+for cfg in "\$VW_ENV_FILE" "\$VW_DIR/.env" "\$VW_COMPOSE_FILE"; do
+    if [[ -f "\$cfg" ]]; then
+        cp -a "\$cfg" "\$STAGE/config/"
+    fi
+done
+
+# 3. 打包压缩
+TS="\$(date '+%Y%m%d-%H%M%S')"
+OUT="\$VW_BACKUP_DIR/vw-backup-\${TS}.tar.gz"
+TMP_OUT="\${OUT}.tmp"
+tar -czf "\$TMP_OUT" -C "\$STAGE" vw-data config
+chmod 600 "\$TMP_OUT"
+mv -f "\$TMP_OUT" "\$OUT"
+SZ="\$(du -h "\$OUT" 2>/dev/null | awk '{print \$1}')"
+log "OK: 备份完成 -> \$OUT (\$SZ)"
+
+# 4. 清理超出保留份数的旧备份
+OLD_LIST=\$(find "\$VW_BACKUP_DIR" -maxdepth 1 -type f -name 'vw-backup-*.tar.gz' 2>/dev/null | sort -r | tail -n +\$((KEEP + 1)) || true)
+if [[ -n "\$OLD_LIST" ]]; then
+    while IFS= read -r f; do
+        [[ -n "\$f" ]] && rm -f "\$f" && log "INFO: 已清理旧备份 -> \$(basename "\$f")"
+    done <<< "\$OLD_LIST"
+fi
+EOF
+    chmod 700 "$VW_BACKUP_SCRIPT"
+    log_ok "已生成备份脚本: ${VW_BACKUP_SCRIPT}"
+}
+
+_vw_show_dashboard() {
+    local detailed="${1:-0}"
+    local health="" st_line="" ver="" dom="" signups="" invites="" ip_hdr="" lport=""
+    local mem_line="" cpu_line="" alive_code=""
+
+    health="$(_vw_container_health)"
+    case "$health" in
+        healthy)   st_line="${C_GREEN}运行中 (healthy)${C_RESET}" ;;
+        starting)  st_line="${C_YELLOW}运行中 (starting)${C_RESET}" ;;
+        unhealthy) st_line="${C_RED}运行中 (unhealthy)${C_RESET}" ;;
+        running)   st_line="${C_GREEN}运行中${C_RESET}" ;;
+        stopped)   st_line="${C_RED}已停止${C_RESET}" ;;
+        missing)   st_line="${C_GRAY}未部署${C_RESET}" ;;
+        no-docker) st_line="${C_RED}未安装 Docker${C_RESET}" ;;
+        *)         st_line="${C_YELLOW}${health}${C_RESET}" ;;
+    esac
+
+    ver="$(_vw_version 2>/dev/null || true)"
+    dom="$(_vw_get_env DOMAIN 2>/dev/null || true)"
+    signups="$(_vw_get_env SIGNUPS_ALLOWED 2>/dev/null || true)"
+    invites="$(_vw_get_env INVITATIONS_ALLOWED 2>/dev/null || true)"
+    ip_hdr="$(_vw_get_env IP_HEADER 2>/dev/null || true)"
+    lport="$(_vw_local_port)"
+
+    local signup_line="${C_GRAY}未设置${C_RESET}"
+    case "$signups" in
+        false|FALSE|0) signup_line="${C_GREEN}已关闭${C_RESET}" ;;
+        true|TRUE|1)   signup_line="${C_YELLOW}已开启${C_RESET}" ;;
+        "")            signup_line="${C_GRAY}默认开启${C_RESET}" ;;
+        *)             signup_line="$signups" ;;
+    esac
+
+    printf '%b╔══════════════════════════════════════════════════════════╗%b\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
+    printf '%b║       Vaultwarden 密码库管理面板 (mybox v%s)         ║%b\n' "${C_BOLD}${C_CYAN}" "${TOOL_VERSION}" "$C_RESET"
+    printf '%b╚══════════════════════════════════════════════════════════╝%b\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
+    printf '  服务状态  : %b%s\n' "$st_line" "${ver:+    版本: v${ver}}"
+    if _vw_is_installed; then
+        printf '  访问地址  : %b%s%b\n' "$C_BOLD" "${dom:-未设置 DOMAIN}" "$C_RESET"
+        printf '  本地端口  : %s    公开注册: %b    邀请: %s\n' "$lport" "$signup_line" "${invites:-默认}"
+        [[ -n "$ip_hdr" ]] && printf '  真实 IP 头: %s\n' "$ip_hdr"
+        printf '  反向代理  : %b\n' "$(_vw_caddy_info "$dom")"
+        if _vw_is_running; then
+            read -r cpu_line mem_line < <(docker stats --no-stream --format '{{.CPUPerc}} {{.MemUsage}}({{.MemPerc}})' "$VW_CONTAINER" 2>/dev/null || echo "- -")
+            printf '  资源占用  : 内存 %s    CPU %s\n' "${mem_line:-未知}" "${cpu_line:-未知}"
+        fi
+        printf '  数据统计  : 用户数 %b%s%b    数据库 %s    数据目录 %s\n' "$C_BOLD" "$(_vw_user_count)" "$C_RESET" "$(_vw_db_size)" "$(_vw_data_size)"
+        printf '  自动备份  : %b\n' "$(_vw_cron_summary)"
+        printf '  备份概览  : %b\n' "$(_vw_backup_summary)"
+    else
+        printf '  提示      : 未检测到 %s 或 %s 容器\n' "$VW_DIR" "$VW_CONTAINER"
+    fi
+    printf '  快捷命令  : %bmb vw%b (主菜单 6)\n' "$C_GREEN" "$C_RESET"
+
+    if [[ "$detailed" == "1" ]] && _vw_is_running; then
+        print_line "-" 60
+        if has_cmd curl; then
+            local hp=""
+            hp=$(printf '%s' "$lport" | awk -F: '{print $NF}')
+            if [[ "$hp" =~ ^[0-9]+$ ]]; then
+                alive_code=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${hp}/alive" 2>/dev/null || echo "ERR")
+                printf '  本地健康  : http://127.0.0.1:%s/alive -> %s\n' "$hp" "$alive_code"
+            fi
+            if [[ -n "$dom" ]]; then
+                alive_code=$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' "${dom%/}/alive" 2>/dev/null || echo "ERR")
+                printf '  公网健康  : %s/alive -> %s\n' "${dom%/}" "$alive_code"
+            fi
+        fi
+        if has_cmd sqlite3 && [[ -f "${VW_DATA_DIR}/db.sqlite3" ]]; then
+            local db_ok=""
+            db_ok=$(sqlite3 -readonly "${VW_DATA_DIR}/db.sqlite3" "PRAGMA integrity_check;" 2>/dev/null || echo "检查失败")
+            printf '  库完整性  : %s\n' "$db_ok"
+        fi
+    fi
+    print_line "-" 60
+}
+
+vw_backup_now() {
+    local keep="${1:-}"
+    is_root || { log_err "执行备份需要 root 权限。"; return 1; }
+    if [[ ! -x "$VW_BACKUP_SCRIPT" ]]; then
+        _vw_write_backup_script || return 1
+    fi
+    if [[ -z "$keep" ]]; then
+        local line=""
+        line="$(_vw_cron_line || true)"
+        keep=$(printf '%s' "$line" | sed -n 's/.*--keep[= ]\([0-9]*\).*/\1/p' | head -n1)
+    fi
+    keep="${keep:-$VW_BACKUP_KEEP_DEFAULT}"
+    print_section "立即备份 Vaultwarden"
+    "$VW_BACKUP_SCRIPT" --keep "$keep"
+}
+
+_vw_set_cron() {
+    local sched="$1" keep="$2"
+    has_cmd crontab || { log_err "未找到 crontab 命令，请先安装 cron。"; return 1; }
+    [[ "$keep" =~ ^[0-9]+$ ]] && (( keep >= 1 )) || { log_err "保留份数必须是正整数。"; return 1; }
+    _vw_write_backup_script || return 1
+
+    local cur="" next=""
+    cur=$(crontab -l 2>/dev/null || true)
+    next=$(printf '%s\n' "$cur" | grep -vF "$VW_BACKUP_CRON_TAG" || true)
+    local job="${sched} ${VW_BACKUP_SCRIPT} --keep ${keep} >/dev/null 2>&1 ${VW_BACKUP_CRON_TAG}"
+    if [[ -n "$next" ]]; then
+        printf '%s\n%s\n' "$next" "$job" | crontab -
+    else
+        printf '%s\n' "$job" | crontab -
+    fi
+    log_ok "已配置自动备份: ${sched}（保留最近 ${keep} 份）"
+}
+
+_vw_disable_cron() {
+    has_cmd crontab || { log_warn "未找到 crontab 命令。"; return 0; }
+    local cur="" next=""
+    cur=$(crontab -l 2>/dev/null || true)
+    if ! printf '%s\n' "$cur" | grep -qF "$VW_BACKUP_CRON_TAG"; then
+        log_info "当前未启用 Vaultwarden 自动备份任务。"
+        return 0
+    fi
+    next=$(printf '%s\n' "$cur" | grep -vF "$VW_BACKUP_CRON_TAG" || true)
+    if [[ -n "$next" ]]; then
+        printf '%s\n' "$next" | crontab -
+    else
+        crontab -r 2>/dev/null || true
+    fi
+    log_ok "已关闭 Vaultwarden 自动备份定时任务（已有备份文件已保留）。"
+}
+
+vw_backup_cron_menu() {
+    is_root || { log_err "配置定时任务需要 root 权限。"; return 1; }
+    print_section "配置 Vaultwarden 自动备份"
+    printf '  当前状态: %b\n' "$(_vw_cron_summary)"
+    print_line "-" 52
+    printf '  %b1.%b  每天 03:30 自动备份（推荐）\n' "$C_CYAN" "$C_RESET"
+    printf '  %b2.%b  每 12 小时自动备份（00:30 / 12:30）\n' "$C_CYAN" "$C_RESET"
+    printf '  %b3.%b  每周日 04:00 自动备份\n' "$C_CYAN" "$C_RESET"
+    printf '  %b4.%b  自定义 cron 表达式\n' "$C_CYAN" "$C_RESET"
+    printf '  %b5.%b  关闭自动备份定时任务\n' "$C_YELLOW" "$C_RESET"
+    printf '  %b0.%b  返回\n' "$C_CYAN" "$C_RESET"
+    print_line "-" 52
+
+    local ch="" sched="" keep=""
+    if ! _fw_tty_read ch "请选择备份周期: "; then return 0; fi
+    ch="$(_sys_trim "$ch")"
+    case "$ch" in
+        1) sched="30 3 * * *" ;;
+        2) sched="30 */12 * * *" ;;
+        3) sched="0 4 * * 0" ;;
+        4)
+            if ! _fw_tty_read sched "请输入 5 段 cron 表达式（如 0 3 * * *）: "; then return 0; fi
+            sched="$(_sys_trim "$sched")"
+            if [[ "$(printf '%s' "$sched" | awk '{print NF}')" != "5" ]]; then
+                log_err "cron 表达式必须是 5 段格式。"
+                return 1
+            fi
+            ;;
+        5) _vw_disable_cron; return 0 ;;
+        0|"") return 0 ;;
+        *) log_warn "无效选项: $ch"; return 1 ;;
+    esac
+
+    if ! _fw_tty_read keep "保留最近多少份备份（默认 ${VW_BACKUP_KEEP_DEFAULT}）: "; then return 0; fi
+    keep="$(_sys_trim "$keep")"
+    keep="${keep:-$VW_BACKUP_KEEP_DEFAULT}"
+    _vw_set_cron "$sched" "$keep"
+}
+
+vw_backup_list() {
+    print_section "Vaultwarden 备份列表与日志"
+    printf '  备份目录: %s\n' "$VW_BACKUP_DIR"
+    printf '  定时任务: %b\n' "$(_vw_cron_summary)"
+    print_line "-" 60
+    if [[ -d "$VW_BACKUP_DIR" ]]; then
+        local files=() idx=1 f sz mt
+        mapfile -t files < <(find "$VW_BACKUP_DIR" -maxdepth 1 -type f -name 'vw-backup-*.tar.gz' 2>/dev/null | sort -r)
+        if (( ${#files[@]} == 0 )); then
+            printf '  %b暂无备份文件。%b\n' "$C_GRAY" "$C_RESET"
+        else
+            for f in "${files[@]}"; do
+                sz=$(human_bytes "$(stat -c '%s' "$f" 2>/dev/null || echo 0)")
+                mt=$(date -d "@$(stat -c '%Y' "$f" 2>/dev/null || echo 0)" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "-")
+                printf '  %2d. %-34s %10s  %s\n' "$idx" "${f##*/}" "$sz" "$mt"
+                idx=$((idx + 1))
+            done
+        fi
+    else
+        printf '  %b备份目录尚未创建。%b\n' "$C_GRAY" "$C_RESET"
+    fi
+    if [[ -f "$VW_BACKUP_LOG" ]]; then
+        print_line "-" 60
+        printf '  %b最近备份日志:%b\n' "$C_CYAN" "$C_RESET"
+        tail -n 10 "$VW_BACKUP_LOG" | sed 's/^/  /'
+    fi
+}
+
+vw_restore_backup() {
+    is_root || { log_err "恢复备份需要 root 权限。"; return 1; }
+    [[ -d "$VW_BACKUP_DIR" ]] || { log_err "备份目录不存在: $VW_BACKUP_DIR"; return 1; }
+    local files=() idx=1 f sz pick="" target="" confirm=""
+    mapfile -t files < <(find "$VW_BACKUP_DIR" -maxdepth 1 -type f -name 'vw-backup-*.tar.gz' 2>/dev/null | sort -r)
+    if (( ${#files[@]} == 0 )); then
+        log_err "未找到可恢复的备份文件。"
+        return 1
+    fi
+
+    print_section "从备份恢复 Vaultwarden"
+    for f in "${files[@]}"; do
+        sz=$(human_bytes "$(stat -c '%s' "$f" 2>/dev/null || echo 0)")
+        printf '  %2d. %s (%s)\n' "$idx" "${f##*/}" "$sz"
+        idx=$((idx + 1))
+    done
+    printf '   0. 取消\n'
+    print_line "-" 52
+    if ! _fw_tty_read pick "请输入要恢复的备份编号: "; then return 0; fi
+    pick="$(_sys_trim "$pick")"
+    [[ "$pick" == "0" || -z "$pick" ]] && return 0
+    if ! [[ "$pick" =~ ^[0-9]+$ ]] || (( pick < 1 || pick > ${#files[@]} )); then
+        log_err "无效编号: $pick"
+        return 1
+    fi
+    target="${files[$((pick - 1))]}"
+    log_warn "恢复将覆盖 ${VW_DATA_DIR} 中现有数据（恢复前会自动先备份一份当前数据）。"
+    if ! _fw_tty_read confirm "确认从 ${target##*/} 恢复？输入 YES 确认: "; then return 0; fi
+    if [[ "$confirm" != "YES" ]]; then
+        log_info "已取消恢复。"
+        return 0
+    fi
+
+    log_info "先备份当前状态..."
+    vw_backup_now || { log_err "恢复前安全备份失败，已中止。"; return 1; }
+
+    local stage=""
+    stage="$(mktemp -d /tmp/vw-restore.XXXXXX)"
+    tar -xzf "$target" -C "$stage" || { rm -rf "$stage"; log_err "解压备份失败。"; return 1; }
+    if [[ ! -d "$stage/vw-data" ]]; then
+        rm -rf "$stage"
+        log_err "备份包结构无效（缺少 vw-data）。"
+        return 1
+    fi
+
+    if [[ -f "$VW_COMPOSE_FILE" ]]; then
+        (cd "$VW_DIR" && docker compose stop) || true
+    else
+        docker stop "$VW_CONTAINER" >/dev/null 2>&1 || true
+    fi
+
+    rm -f "${VW_DATA_DIR}/db.sqlite3-wal" "${VW_DATA_DIR}/db.sqlite3-shm" 2>/dev/null || true
+    cp -af "$stage/vw-data/." "$VW_DATA_DIR/"
+    rm -rf "$stage"
+
+    if [[ -f "$VW_COMPOSE_FILE" ]]; then
+        (cd "$VW_DIR" && docker compose up -d)
+    else
+        docker start "$VW_CONTAINER"
+    fi
+    log_ok "已从 ${target##*/} 恢复并重启 Vaultwarden。"
+}
+
+vw_toggle_signups() {
+    is_root || { log_err "需要 root 权限。"; return 1; }
+    local ef="" cur="" next=""
+    ef="$(_vw_env_file)"
+    if [[ -z "$ef" ]]; then
+        log_err "未找到 Vaultwarden 环境文件 (${VW_ENV_FILE})。"
+        return 1
+    fi
+    cur="$(_vw_get_env SIGNUPS_ALLOWED 2>/dev/null || true)"
+    if [[ "$cur" == "true" || "$cur" == "TRUE" || "$cur" == "1" ]]; then
+        next="false"
+    else
+        next="true"
+    fi
+    if grep -q '^SIGNUPS_ALLOWED=' "$ef"; then
+        sed -i "s/^SIGNUPS_ALLOWED=.*/SIGNUPS_ALLOWED=${next}/" "$ef"
+    else
+        printf '\nSIGNUPS_ALLOWED=%s\n' "$next" >> "$ef"
+    fi
+    (cd "$VW_DIR" && docker compose up -d --force-recreate)
+    log_ok "SIGNUPS_ALLOWED 已切换为: ${next}"
+}
+
+vw_restart() {
+    is_root || { log_err "需要 root 权限。"; return 1; }
+    if [[ -f "$VW_COMPOSE_FILE" ]]; then
+        (cd "$VW_DIR" && docker compose restart)
+    else
+        docker restart "$VW_CONTAINER"
+    fi
+    log_ok "Vaultwarden 已重启。"
+}
+
+vw_logs() {
+    local n="${1:-50}"
+    docker logs --tail="$n" "$VW_CONTAINER" 2>&1 || log_err "读取容器日志失败。"
+}
+
+vw_menu() {
+    local standalone="${1:-}" ch=""
+    while true; do
+        [[ -t 1 ]] && clear 2>/dev/null || true
+        _vw_show_dashboard 0
+        printf '  %b1.%b  查看详细状态（健康检查 / 库完整性 / 反代）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b2.%b  立即执行一次备份（SQLite 热备份 + 校验）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b3.%b  配置自动备份（周期 / 保留份数 / 开关）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b4.%b  查看备份列表与日志\n' "$C_CYAN" "$C_RESET"
+        printf '  %b5.%b  从备份恢复\n' "$C_CYAN" "$C_RESET"
+        printf '  %b6.%b  切换公开注册开关（SIGNUPS_ALLOWED）\n' "$C_CYAN" "$C_RESET"
+        printf '  %b7.%b  重启 Vaultwarden 容器\n' "$C_CYAN" "$C_RESET"
+        printf '  %b8.%b  查看运行日志（最近 50 行）\n' "$C_CYAN" "$C_RESET"
+        print_line "-" 60
+        if [[ "$standalone" == "standalone" ]]; then
+            printf '  %bm.%b  切换到 mybox 完整主菜单\n' "$C_CYAN" "$C_RESET"
+            printf '  %b0.%b  退出\n' "$C_CYAN" "$C_RESET"
+        else
+            printf '  %b0.%b  返回主菜单\n' "$C_CYAN" "$C_RESET"
+        fi
+        print_line "-" 60
+
+        if ! _fw_tty_read ch "请输入选项编号并回车: "; then
+            printf '\n'
+            return 0
+        fi
+        ch="$(_sys_trim "$ch")"
+        case "$ch" in
+            1) [[ -t 1 ]] && clear 2>/dev/null || true; _vw_show_dashboard 1; press_enter ;;
+            2) vw_backup_now; press_enter ;;
+            3) vw_backup_cron_menu; press_enter ;;
+            4) vw_backup_list; press_enter ;;
+            5) vw_restore_backup; press_enter ;;
+            6) vw_toggle_signups; press_enter ;;
+            7) vw_restart; press_enter ;;
+            8) vw_logs 50; press_enter ;;
+            m|M)
+                if [[ "$standalone" == "standalone" ]]; then
+                    main_menu
+                    return 0
+                fi
+                ;;
+            0|q|Q|exit) return 0 ;;
+            "") continue ;;
+            *) log_warn "无效选项: ${ch}"; sleep 1 ;;
+        esac
+    done
+}
+
+vw_cli_usage() {
+    cat <<EOF
+Vaultwarden 密码库状态与自动备份管理
+
+用法:
+  mb vw                         进入 Vaultwarden 管理面板（主菜单 6）
+  mb vw status                  查看状态面板（含健康检查与数据库完整性）
+  mb vw backup [--keep N]       立即执行一次一致性热备份
+  mb vw backups                 查看备份列表与最近日志
+  mb vw cron-on [keep] [expr]   启用自动备份（默认保留 ${VW_BACKUP_KEEP_DEFAULT} 份，每天 03:30）
+  mb vw cron-off                关闭自动备份定时任务
+  mb vw restore                 交互式从备份恢复
+  mb vw toggle-signups          切换 SIGNUPS_ALLOWED 开关并重建容器
+  mb vw restart                 重启 Vaultwarden 容器
+  mb vw log [n]                 查看最近 n 行日志（默认 50）
+EOF
+}
+
+_dispatch_vw_cmd() {
+    if (( $# == 0 )); then
+        vw_menu
+        return $?
+    fi
+    local vsub="$1"
+    shift || true
+    case "$vsub" in
+        menu|面板)         vw_menu ;;
+        status|状态)       _vw_show_dashboard 1 ;;
+        backup|备份)
+            local keep=""
+            if [[ "${1:-}" == "--keep" ]]; then
+                keep="${2:-}"
+            elif [[ "${1:-}" == --keep=* ]]; then
+                keep="${1#*=}"
+            fi
+            vw_backup_now "$keep"
+            ;;
+        backups|list|列表) vw_backup_list ;;
+        cron-on|自动备份)
+            local keep="${1:-$VW_BACKUP_KEEP_DEFAULT}"
+            local expr="${2:-30 3 * * *}"
+            _vw_set_cron "$expr" "$keep"
+            ;;
+        cron-off|关闭备份) _vw_disable_cron ;;
+        restore|恢复)      vw_restore_backup ;;
+        toggle-signups)    vw_toggle_signups ;;
+        restart|重启)      vw_restart ;;
+        log|logs|日志)     vw_logs "${1:-50}" ;;
+        help|-h|--help)    vw_cli_usage ;;
+        *)
+            log_err "未知 vw 子命令: ${vsub}"
+            vw_cli_usage
+            return 1
+            ;;
+    esac
+}
+
+# ============================================================================
 # 快捷命令安装 / 自更新 / 卸载
 # ============================================================================
 
@@ -7904,6 +8600,9 @@ ${TOOL_NAME} v${TOOL_VERSION} - 个人 DIY 服务器管理工具箱（单文件�
   ${SHORT_CMD} snell [子命令]         5. Snell v6 代理节点（也可直接运行 snell）
      子命令: menu | status | install | info | port | restart | log [n]
              update [ver] | takeover [port] | migrate | uninstall
+  ${SHORT_CMD} vw [子命令]            6. Vaultwarden 密码库（状态 / 自动备份 / 恢复）
+     子命令: menu | status | backup | backups | cron-on [keep] [expr]
+             cron-off | restore | toggle-signups | restart | log [n]
   ${SHORT_CMD} install [URL]          安装/更新快捷命令 (${INSTALL_BIN}，并同步 fw/vps-init/snell)
   ${SHORT_CMD} self-update [URL]      88. 从 GitHub 检查并更新脚本自身（支持 --force/--dry-run）
   ${SHORT_CMD} uninstall              卸载快捷命令
@@ -7928,6 +8627,7 @@ ${TOOL_NAME} v${TOOL_VERSION} - 个人 DIY 服务器管理工具箱（单文件�
   ${SHORT_CMD} 反代                   同 proxy
   ${SHORT_CMD} 防火墙 / 隐身          同 fw
   ${SHORT_CMD} 节点                   同 snell
+  ${SHORT_CMD} 密码库                 同 vw
   ${SHORT_CMD} 强制重启 / 重启        同 reboot
   ${SHORT_CMD} 安装                   同 install
   ${SHORT_CMD} 卸载                   同 uninstall
@@ -7961,6 +8661,7 @@ main_menu() {
         printf '  %b3.%b  网站管理\n' "$C_CYAN" "$C_RESET"
         printf '  %b4.%b  防火墙与隐身加固 %b(nftables / 白名单 / ASN / 一键初始化)%b\n' "$C_CYAN" "$C_RESET" "$C_GRAY" "$C_RESET"
         printf '  %b5.%b  Snell v6 代理节点 %b(安装 / 节点配置 / 内核更新 / 日志)%b\n' "$C_CYAN" "$C_RESET" "$C_GRAY" "$C_RESET"
+        printf '  %b6.%b  Vaultwarden 密码库 %b(状态 / 自动备份 / 恢复 / 注册开关)%b\n' "$C_CYAN" "$C_RESET" "$C_GRAY" "$C_RESET"
         print_line "-" 52
         printf '  %b9.%b  安装/更新快捷命令 (%s / fw / snell)\n' "$C_CYAN" "$C_RESET" "$SHORT_CMD"
         printf '  %b88.%b 更新脚本\n' "$C_CYAN" "$C_RESET"
@@ -7992,6 +8693,9 @@ main_menu() {
             5)
                 snell_menu
                 ;;
+            6)
+                vw_menu
+                ;;
             9)
                 install_shortcut
                 press_enter
@@ -8014,7 +8718,7 @@ main_menu() {
                 continue
                 ;;
             *)
-                log_warn "无效选项: ${choice}（请输入 1 / 2 / 3 / 4 / 5 / 9 / 88 / 99 / 0 后回车）"
+                log_warn "无效选项: ${choice}（请输入 1 / 2 / 3 / 4 / 5 / 6 / 9 / 88 / 99 / 0 后回车）"
                 sleep 1
                 ;;
         esac
@@ -8176,6 +8880,9 @@ main() {
             ;;
         snell|snell-v6|节点)
             _dispatch_snell_cmd "$@"
+            ;;
+        vw|vaultwarden|密码库)
+            _dispatch_vw_cmd "$@"
             ;;
         web|网站管理)
             web_menu
